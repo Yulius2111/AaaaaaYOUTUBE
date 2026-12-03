@@ -1,18 +1,27 @@
 name: Build YouTube Learn APK
 
-# Cara kerja: upload ZIP (dasar lalu ZIP update) ke repo -> workflow ini mengekstrak ZIP,
-# membangun patch RVX + "KataKlik learn mode", lalu menempelkannya ke APK YouTube Anda
-# (youtube.apk / youtube.apkm dari Release bertag "yt-input") -> hasil APK ada di Artifacts.
+# Cara kerja:
+#   1. Repo berisi SATU file ZIP proyek (YoutubeKW-learn-rvx-v4.zip) di folder paling atas.
+#   2. Workflow mengekstrak ZIP itu, membangun patch RVX + "KataKlik learn mode",
+#      lalu menempelkannya ke APK YouTube Anda (Release bertag "yt-input", file youtube.apk / youtube.apkm).
+#   3. Hasil: APK di tab Actions -> run terbaru -> Artifacts -> YouTube-Learn-APK.
+#
+# Jalan otomatis saat ZIP di-push, atau manual lewat Actions -> Run workflow.
 
 on:
   push:
     paths:
-      - '**.zip'
+      - '*.zip'
+      - '.github/workflows/build-youtube-learn.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: read
+
+concurrency:
+  group: build-youtube-learn
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -25,27 +34,34 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Ekstrak semua ZIP (lama -> baru, yang baru menimpa) dan cari proyek
+      # Gagal cepat: cek APK YouTube dulu sebelum build yang makan waktu.
+      - name: Cek APK YouTube (Release yt-input)
         run: |
-          mkdir -p work
-          : > zips.txt
-          for z in $(find . -maxdepth 2 -name '*.zip' -not -path './work/*' -not -path './.git/*'); do
-            T=$(git log -1 --format=%ct -- "$z" 2>/dev/null || true)
-            echo "${T:-0} $z" >> zips.txt
-          done
-          if [ ! -s zips.txt ]; then echo "Error: tidak ada file ZIP di repo."; exit 1; fi
-          LC_ALL=C sort -k1,1n -k2,2 zips.txt > zips.sorted
-          echo "Urutan ekstrak:"; cat zips.sorted
-          while read -r T Z; do
-            echo "Ekstrak: $Z"
-            unzip -o -q "$Z" -d work
-          done < zips.sorted
-          GRADLEW=$(find work -maxdepth 4 -name gradlew | head -1)
+          mkdir -p tools
+          if ! gh release download yt-input --repo "$GITHUB_REPOSITORY" --pattern 'youtube.*' --dir tools; then
+            echo "::error::Release bertag 'yt-input' berisi youtube.apk (atau youtube.apkm) belum ada."
+            echo "Buat: Releases -> Draft a new release -> tag: yt-input -> lampirkan youtube.apk -> Publish release."
+            exit 1
+          fi
+          ls -la tools
+
+      - name: Ekstrak ZIP proyek
+        run: |
+          mapfile -t ZIPS < <(find . -maxdepth 1 -name '*.zip' -type f | sort)
+          if [ "${#ZIPS[@]}" -eq 0 ]; then
+            echo "::error::Tidak ada file ZIP di folder paling atas repo."; exit 1
+          fi
+          if [ "${#ZIPS[@]}" -gt 1 ]; then
+            echo "::warning::Ada ${#ZIPS[@]} ZIP: ${ZIPS[*]}. Hanya yang terakhir (urut nama) dipakai. Sebaiknya sisakan satu."
+          fi
+          ZIP="${ZIPS[-1]}"
+          echo "Memakai: $ZIP"
+          rm -rf work && mkdir -p work
+          unzip -q "$ZIP" -d work
+          GRADLEW=$(find work -maxdepth 3 -name gradlew | head -1)
           if [ -z "$GRADLEW" ]; then
-            echo "Error: gradlew tidak ditemukan. Isi work/:"; find work -maxdepth 3 | head -50; exit 1
+            echo "::error::gradlew tidak ditemukan di dalam ZIP. Isi work/:"; find work -maxdepth 2 | head -30; exit 1
           fi
           PROJ=$(dirname "$GRADLEW")
           echo "PROJ=$PROJ" >> "$GITHUB_ENV"
@@ -57,22 +73,28 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Setup Gradle (cache)
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Build patch (RVX + KataKlik learn mode)
         working-directory: ${{ env.PROJ }}
         run: |
           chmod +x gradlew
-          ./gradlew :patches:buildAndroid --no-daemon --stacktrace
+          ./gradlew :patches:buildAndroid --no-daemon --console=plain 2>&1 | tee ../build.log
+          test "${PIPESTATUS[0]}" -eq 0
           echo "Hasil build:"; ls -la patches/build/libs
 
-      - name: Siapkan CLI dan APK YouTube
+      - name: Ringkasan error build (jika gagal)
+        if: failure()
         run: |
-          mkdir -p tools
+          echo "### Error build" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|FAILED|What went wrong|Execution failed|Unresolved reference|e: file" work/build.log | head -30 >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Unduh Morphe CLI
+        run: |
           gh release download --repo MorpheApp/morphe-cli --pattern 'morphe-desktop-*-all.jar' --dir tools
-          if ! gh release download yt-input --repo "$GITHUB_REPOSITORY" --pattern 'youtube.*' --dir tools; then
-            echo "Error: Release bertag 'yt-input' dengan file youtube.apk (atau youtube.apkm) belum ada."
-            echo "Buat lewat Releases -> Draft a new release -> tag: yt-input -> lampirkan youtube.apk -> Publish."
-            exit 1
-          fi
           ls -la tools
 
       - name: Tempel patch ke YouTube
@@ -81,15 +103,17 @@ jobs:
           CLI=$(ls tools/morphe-desktop-*-all.jar | head -1)
           APP=$(ls tools/youtube.apk tools/youtube.apkm 2>/dev/null | head -1)
           echo "Patches: $PATCHES"; echo "CLI: $CLI"; echo "App: $APP"
+          test -n "$PATCHES" || { echo "::error::File patch (.mpp/.rvp) tidak ditemukan"; exit 1; }
           java -jar "$CLI" patch -p "$PATCHES" "$APP"
           mkdir -p out
           find tools -name '*.apk' -newer "$CLI" -not -name 'youtube.apk' -exec cp {} out/ \; || true
-          find . -name '*patched*.apk' -not -path './out/*' -exec cp {} out/ \; || true
+          find . -name '*patched*.apk' -not -path './out/*' -not -path './work/*' -exec cp {} out/ \; || true
           ls -la out
-          test -n "$(ls out/*.apk 2>/dev/null)" || { echo "Error: APK hasil tidak ditemukan"; exit 1; }
+          test -n "$(ls out/*.apk 2>/dev/null)" || { echo "::error::APK hasil tidak ditemukan"; exit 1; }
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: YouTube-Learn-APK
           path: out/*.apk
+          if-no-files-found: error
