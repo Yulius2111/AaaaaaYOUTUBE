@@ -25,14 +25,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Ekstrak ZIP dan cari proyek
+      - name: Ekstrak ZIP terbaru dan cari proyek
         run: |
           mkdir -p work
-          for z in $(find . -maxdepth 2 -name '*.zip' -not -path './work/*'); do
-            echo "Ekstrak $z"
-            unzip -o -q "$z" -d work
+          NEWEST=""; BEST=0
+          for z in $(find . -maxdepth 2 -name '*.zip' -not -path './work/*' -not -path './.git/*'); do
+            T=$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0)
+            [ -z "$T" ] && T=0
+            echo "ZIP: $z (commit $T)"
+            if [ "$T" -ge "$BEST" ]; then BEST=$T; NEWEST="$z"; fi
           done
+          if [ -z "$NEWEST" ]; then echo "Error: tidak ada file ZIP di repo."; exit 1; fi
+          echo "Dipakai: $NEWEST"
+          unzip -o -q "$NEWEST" -d work
           GRADLEW=$(find work -maxdepth 4 -name gradlew | head -1)
           if [ -z "$GRADLEW" ]; then
             echo "Error: gradlew tidak ditemukan. Isi work/:"; find work -maxdepth 3 | head -50; exit 1
