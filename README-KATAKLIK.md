@@ -1,20 +1,24 @@
-# KataKlik learn mode v2 untuk RVX (anddea/revanced-patches)
+# KlikTube learn mode (update v3) untuk RVX
 
-## Pakai
-- Landscape, ketuk layar -> tombol ":" di barisan tombol atas. Ketuk = ON (kotak biru) / OFF (transparan).
-- TAHAN tombol ":" = Pengaturan (font, latar, garis tepi, bayangan, riwayat kata, export Excel).
-- ON: caption YouTube bawaan tidak dinyalakan otomatis; subtitle KataKlik tampil, selalu Inggris
-  (subtitle asli Inggris -> auto-sub Inggris -> terjemahan otomatis ke Inggris; tidak pernah Arab dll).
-- Ketuk kata: kata hijau, video pause, gelembung arti runcing. Ketuk di luar: lanjut.
+Aplikasi hasil patch bernama **KlikTube** dengan ikon hijau (preset "kliktube" di Custom branding).
 
-## Isi pengaturan (disimpan permanen)
-Ukuran font, latar hitam subtitle (0-100%), garis tepi kata, bayangan, Riwayat kata (hapus satu / hapus semua),
-Export Excel (-> Download/KataKlik_YouTube.xlsx), Kembalikan tampilan standar.
+## Perilaku
+- Layar POTRET: tombol ":" OFF, caption YouTube normal.
+- Layar LANDSCAPE/fullscreen: tombol ":" otomatis ON (kotak biru), caption YouTube tidak dinyalakan otomatis,
+  subtitle KlikTube tampil (selalu Inggris: asli -> auto-sub Inggris -> terjemahan otomatis ke Inggris).
+- Subtitle disusun per KALIMAT (titik/tanda tanya/seru dari auto-sub), kalimat pendek tampil apa adanya,
+  cerita panjang tampil panjang. Latar hitam per baris seperti CC YouTube.
+- Ketuk kata: hijau + video pause + gelembung arti runcing. Ketuk di luar: lanjut.
+- Tombol « N dtk / N dtk » (tap to seek) muncul bersama kontrol pemutar.
+- Tombol Download YouTube dialihkan ke YTDLnis (popup unduhan muncul dari YTDLnis).
+- TAHAN tombol ":" = Pengaturan.
 
-## File baru
-patches/.../learnmode/LearnModePatch.kt, extensions/.../patches/learn/*, extensions/.../videoplayer/LearnModeButton.java,
-resources di patches/src/main/resources/youtube/learnmode/ (ikon, layout tombol, kamus ~3 MB).
-## File RVX yang diubah (1 baris logika)
-extensions/shared/.../patches/AutoCaptionsPatch.java : caption otomatis YouTube mati saat mode belajar ON.
+## Pengaturan (tersimpan permanen)
+Font, latar subtitle, garis tepi, bayangan, posisi subtitle (naik/turun), tap to seek (1-5 dtk, per 0,5),
+panjang subtitle (maks. huruf), tahan setelah kalimat selesai, Refresh subtitle, Download (YTDLnis),
+Riwayat kata, Export Excel, Kembalikan tampilan standar.
 
+## Update ZIP ini
+Berisi hanya file yang berubah, akar folder `rvx-learn/`. Taruh di repo bersama ZIP lama; workflow mengekstrak
+semua ZIP dari yang terlama ke terbaru (yang baru menimpa), lalu build.
 Belum dikompilasi/diuji di perangkat.

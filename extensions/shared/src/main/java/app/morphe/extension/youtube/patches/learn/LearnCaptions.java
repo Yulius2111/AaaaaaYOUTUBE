@@ -12,8 +12,12 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 
+import app.morphe.extension.shared.innertube.utils.AuthUtils;
 import app.morphe.extension.shared.utils.Logger;
 import app.morphe.extension.shared.utils.Utils;
 
@@ -34,6 +38,30 @@ public final class LearnCaptions {
         }
     }
 
+    /** Hasil mentah. Disusun jadi subtitle oleh {@link LearnSegmenter} sesuai pengaturan. */
+    public static final class Transcript {
+        /** true = auto-sub kata per kata; false = baris utuh (subtitle asli / terjemahan). */
+        public final boolean wordLevel;
+        public final List<LearnSegmenter.Word> words;
+        public final List<Cue> lines;
+
+        Transcript(boolean wordLevel, List<LearnSegmenter.Word> words, List<Cue> lines) {
+            this.wordLevel = wordLevel;
+            this.words = words;
+            this.lines = lines;
+        }
+
+        boolean isEmpty() {
+            return wordLevel ? words.isEmpty() : lines.isEmpty();
+        }
+
+        public List<Cue> build(int maxChars, long holdMs) {
+            return wordLevel
+                    ? LearnSegmenter.fromWords(words, maxChars, holdMs)
+                    : LearnSegmenter.fromLines(lines, holdMs);
+        }
+    }
+
     private static final int TIMEOUT_MS = 15_000;
     private static final String PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
     private static final String USER_AGENT_WEB =
@@ -41,32 +69,47 @@ public final class LearnCaptions {
 
     private LearnCaptions() {}
 
+    private static final class Pick {
+        final String url;
+        final boolean auto;
+        final boolean translated;
+
+        Pick(String url, boolean auto, boolean translated) {
+            this.url = url;
+            this.auto = auto;
+            this.translated = translated;
+        }
+    }
+
     /** Kosong kalau video tidak punya caption atau gagal diambil. */
-    public static List<Cue> fetch(String videoId) {
+    public static Transcript fetch(String videoId) {
         Utils.verifyOffMainThread();
         try {
             String json = post(videoId);
-            String url = pickTrack(json);
-            if (url != null) {
-                String full = url.replaceAll("&fmt=[^&]*", "") + "&fmt=json3";
+            Pick pick = pickTrack(json);
+            if (pick != null) {
+                String full = pick.url.replaceAll("&fmt=[^&]*", "") + "&fmt=json3";
                 String pot = between(json, "\"poToken\":\"", "\"");
                 if (pot != null) full += "&pot=" + pot;
-                List<Cue> cues = parseJson3(get(full));
-                if (!cues.isEmpty()) return cues;
+                Transcript t = parseJson3(get(full), pick.auto && !pick.translated);
+                if (!t.isEmpty()) return t;
             }
         } catch (Exception ex) {
             Logger.printDebug(() -> "Learn: caption lewat innertube gagal", ex);
         }
+        // Cadangan: langsung ke timedtext, hanya Inggris (asli dulu, lalu auto-sub).
         for (String lang : new String[]{"en", "en-US", "en-GB"}) {
-            try {
-                List<Cue> cues = parseJson3(get("https://www.youtube.com/api/timedtext?v=" + videoId
-                        + "&lang=" + lang + "&kind=asr&fmt=json3"));
-                if (!cues.isEmpty()) return cues;
-            } catch (Exception ex) {
-                Logger.printDebug(() -> "Learn: caption langsung gagal", ex);
+            for (boolean asr : new boolean[]{false, true}) {
+                try {
+                    Transcript t = parseJson3(get("https://www.youtube.com/api/timedtext?v=" + videoId
+                            + "&lang=" + lang + (asr ? "&kind=asr" : "") + "&fmt=json3"), asr);
+                    if (!t.isEmpty()) return t;
+                } catch (Exception ex) {
+                    Logger.printDebug(() -> "Learn: caption langsung gagal", ex);
+                }
             }
         }
-        return new ArrayList<>();
+        return new Transcript(false, new ArrayList<>(), new ArrayList<>());
     }
 
     private static String post(String videoId) throws Exception {
@@ -93,6 +136,12 @@ public final class LearnCaptions {
         c.setConnectTimeout(TIMEOUT_MS);
         c.setReadTimeout(TIMEOUT_MS);
         c.setRequestProperty("User-Agent", USER_AGENT_WEB);
+        try {
+            for (Map.Entry<String, String> h : AuthUtils.getRequestHeader().entrySet()) {
+                if (h.getValue() != null && !h.getValue().isEmpty()) c.setRequestProperty(h.getKey(), h.getValue());
+            }
+        } catch (Exception ignored) {
+        }
         if (c.getResponseCode() != 200) throw new Exception("HTTP " + c.getResponseCode());
         return read(c);
     }
@@ -122,7 +171,7 @@ public final class LearnCaptions {
      * Bahasa lain (misalnya Arab) tidak pernah dipakai apa adanya.
      */
     @Nullable
-    private static String pickTrack(String json) {
+    private static Pick pickTrack(String json) {
         try {
             JSONObject caps = new JSONObject(json).optJSONObject("captions");
             if (caps == null) return null;
@@ -142,18 +191,21 @@ public final class LearnCaptions {
                 else if (en && auto && asr == null) asr = base;
                 if (any == null) any = base;
             }
-            if (manual != null) return manual;
-            if (asr != null) return asr;
-            return any != null ? any + "&tlang=en" : null;
+            if (manual != null) return new Pick(manual, false, false);
+            if (asr != null) return new Pick(asr, true, false);
+            return any != null ? new Pick(any + "&tlang=en", false, true) : null;
         } catch (Exception ex) {
             return null;
         }
     }
 
-    private static List<Cue> parseJson3(String json) throws Exception {
-        List<Cue> lines = new ArrayList<>();
+    private static Transcript parseJson3(String json, boolean asr) throws Exception {
         JSONArray events = new JSONObject(json).optJSONArray("events");
-        if (events == null) return lines;
+        List<LearnSegmenter.Word> words = new ArrayList<>();
+        List<Cue> lines = new ArrayList<>();
+        if (events == null) return new Transcript(asr, words, lines);
+        long lastStart = -1;
+        String lastText = "";
         for (int i = 0; i < events.length(); i++) {
             JSONObject e = events.getJSONObject(i);
             if (e.optInt("aAppend", 0) == 1) continue;
@@ -162,17 +214,34 @@ public final class LearnCaptions {
             long start = e.optLong("tStartMs", -1);
             if (start < 0) continue;
             long dur = e.optLong("dDurationMs", 2000);
-            StringBuilder t = new StringBuilder();
-            for (int j = 0; j < segs.length(); j++) t.append(segs.getJSONObject(j).optString("utf8", ""));
-            String text = t.toString().replace('\n', ' ').replace(">>", "")
-                    .replaceAll("\\[[^]]*]", "").replaceAll("[♪♫♩]", "").trim();
-            if (!text.isEmpty()) lines.add(new Cue(start, start + dur, text));
+            if (asr) {
+                for (int j = 0; j < segs.length(); j++) {
+                    JSONObject sg = segs.getJSONObject(j);
+                    String t = sg.optString("utf8", "").replace('\n', ' ').trim();
+                    if (t.isEmpty()) continue;
+                    long ws = start + sg.optLong("tOffsetMs", 0);
+                    if (ws == lastStart && t.equals(lastText)) continue; // buang duplikat
+                    lastStart = ws;
+                    lastText = t;
+                    words.add(new LearnSegmenter.Word(ws, t));
+                }
+            } else {
+                StringBuilder sb = new StringBuilder();
+                for (int j = 0; j < segs.length(); j++) sb.append(segs.getJSONObject(j).optString("utf8", ""));
+                String text = sb.toString().replace('\n', ' ').replace(">>", "")
+                        .replaceAll("\\[[^]]*]", "").replaceAll("[\u266a\u266b\u2669]", "")
+                        .replaceAll("\\s+", " ").trim();
+                if (!text.isEmpty()) lines.add(new Cue(start, start + dur, text));
+            }
         }
-        // Caption ASR saling tumpang tindih: potong akhir tiap baris pada awal baris berikutnya.
-        for (int i = 0; i + 1 < lines.size(); i++) {
-            Cue a = lines.get(i), b = lines.get(i + 1);
-            if (a.endMs > b.startMs) lines.set(i, new Cue(a.startMs, b.startMs, a.text));
+        if (asr) {
+            Collections.sort(words, new Comparator<LearnSegmenter.Word>() {
+                @Override
+                public int compare(LearnSegmenter.Word a, LearnSegmenter.Word b) {
+                    return Long.compare(a.startMs, b.startMs);
+                }
+            });
         }
-        return lines;
+        return new Transcript(asr, words, lines);
     }
 }

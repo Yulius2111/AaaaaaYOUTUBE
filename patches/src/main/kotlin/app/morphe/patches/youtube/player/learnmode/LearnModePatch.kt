@@ -3,6 +3,7 @@ package app.morphe.patches.youtube.player.learnmode
 import app.morphe.patcher.patch.bytecodePatch
 import app.morphe.patcher.patch.resourcePatch
 import app.morphe.patches.shared.captions.baseAutoCaptionsPatch
+import app.morphe.patches.youtube.general.downloads.downloadActionsPatch
 import app.morphe.patches.youtube.utils.compatibility.Constants.COMPATIBILITY_YOUTUBE
 import app.morphe.patches.youtube.utils.playercontrols.addTopControl
 import app.morphe.patches.youtube.utils.playercontrols.injectControl
@@ -50,6 +51,8 @@ val learnModePatch = bytecodePatch(
         videoInformationPatch,
         // Hook "caption otomatis": dipakai agar caption bawaan YouTube mati saat mode belajar ON.
         baseAutoCaptionsPatch,
+        // Tombol Download YouTube -> YTDLnis (default aktif di Settings.java).
+        downloadActionsPatch,
     )
 
     compatibleWith(COMPATIBILITY_YOUTUBE)

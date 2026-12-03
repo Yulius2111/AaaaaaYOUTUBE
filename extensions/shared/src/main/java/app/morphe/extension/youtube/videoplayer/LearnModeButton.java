@@ -40,6 +40,7 @@ public class LearnModeButton {
             );
             instance.setIcon("morphe_learn_mode");
             paint();
+            LearnMode.setStateListener(LearnModeButton::paint);
             LearnMode.onPlayerReady();
         } catch (Exception ex) {
             Logger.printException(() -> "LearnModeButton initialize failure", ex);
@@ -64,11 +65,13 @@ public class LearnModeButton {
 
     /** Injection point. */
     public static void setVisibilityImmediate(boolean visible) {
+        LearnMode.onControlsVisibility(visible);
         if (instance != null) instance.setVisibilityImmediate(visible);
     }
 
     /** Injection point. */
     public static void setVisibility(boolean visible, boolean animated) {
+        LearnMode.onControlsVisibility(visible);
         if (instance != null) instance.setVisibility(visible, animated);
     }
 }

@@ -39,36 +39,55 @@ import app.morphe.extension.shared.utils.Utils;
 import app.morphe.extension.youtube.shared.VideoInformation;
 
 /**
- * Mode belajar KataKlik di dalam YouTube.
- * ON + landscape: caption Inggris digambar ulang di overlay, tiap kata bisa diketuk.
- * Ketuk kata = kata jadi hijau, video pause, gelembung arti runcing di atas kata.
- * Ketuk di luar = lanjut. Tampilan diatur lewat LearnSettings (tahan tombol ":").
+ * Mode belajar KlikTube di dalam YouTube.
+ *
+ * - Layar potret: mode selalu OFF (caption YouTube normal).
+ * - Layar landscape/fullscreen: mode otomatis ON, caption YouTube tidak dinyalakan otomatis,
+ *   subtitle KlikTube (selalu Inggris) tampil dan tiap katanya bisa diketuk.
+ * - Tombol ":" bisa mematikan/menyalakan manual selama orientasi belum berubah.
  */
 @SuppressWarnings("unused")
 public final class LearnMode {
     private static final String PREFS = "morphe_learn_mode";
-    private static final String KEY_ENABLED = "enabled";
     private static final String KEY_HINT_SHOWN = "hintShown";
     private static final Pattern WORD = Pattern.compile("[A-Za-z]+(?:['\u2019][A-Za-z]+)*");
     private static final int TICK_MS = 120;
-    /** Caption muncul sedikit lebih awal (sama seperti sinkron +0,2 dtk di KataKlik v3). */
+    /** Subtitle muncul sedikit lebih awal. */
     private static final long SHIFT_MS = 200;
+    private static final int MAX_ATTEMPTS = 4;
+    private static final long RETRY_GAP_MS = 3000;
     private static final int GREEN = Color.parseColor("#4DB88A");
     private static final String SAMPLE = "You're out of your league.";
 
     private static final Handler UI = new Handler(Looper.getMainLooper());
 
+    // ---- status mode
+    private static volatile boolean enabled = false;
+    private static Boolean lastLandscape = null;
+    private static Runnable stateListener = null;
     private static boolean ticking = false;
+    private static boolean controlsVisible = false;
+
+    // ---- subtitle
     private static String loadedVideoId = null;
+    private static volatile LearnCaptions.Transcript transcript = null;
     private static volatile List<LearnCaptions.Cue> cues = null;
+    private static boolean fetching = false;
+    private static int attempts = 0;
+    private static long lastAttemptAt = 0;
+    private static boolean notFoundShown = false;
+    private static boolean userRefresh = false;
 
     // Estimasi waktu: VideoInformation.getVideoTime() hanya diperbarui sekitar 1x/detik.
     private static long lastReportedTime = -1;
     private static long lastReportedAt = 0;
 
+    // ---- tampilan
     private static FrameLayout overlay;
     private static CaptionText captionView;
     private static Bubble bubble;
+    private static TextView seekBack;
+    private static TextView seekForward;
     private static boolean popupOpen = false;
     private static boolean settingsOpen = false;
     private static String shownText = "";
@@ -76,47 +95,85 @@ public final class LearnMode {
 
     private LearnMode() {}
 
-    // ------------------------------------------------------------ status
+    // ------------------------------------------------------------ status mode
 
     private static SharedPreferences prefs() {
         return Utils.getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    /** Juga dipanggil dari hook caption YouTube: mode ON = caption bawaan YouTube dimatikan. */
+    /** Juga dipanggil dari hook caption YouTube: mode ON = caption bawaan YouTube tidak dinyalakan otomatis. */
     public static boolean isEnabled() {
         try {
-            return prefs().getBoolean(KEY_ENABLED, false);
-        } catch (Exception ex) {
-            return false;
+            syncOrientation();
+        } catch (Exception ignored) {
         }
+        return enabled;
+    }
+
+    private static boolean isLandscape() {
+        Activity a = Utils.getActivity();
+        return a != null
+                && a.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+    }
+
+    /** Potret = OFF, landscape = ON (otomatis tiap orientasi berubah). */
+    private static void syncOrientation() {
+        Activity a = Utils.getActivity();
+        if (a == null) return;
+        boolean land = a.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        if (lastLandscape == null || lastLandscape != land) {
+            lastLandscape = land;
+            enabled = land;
+            if (land) LearnDictionary.loadAsync();
+            notifyState();
+            if (!land) UI.post(LearnMode::onTurnedOff);
+        }
+    }
+
+    private static void notifyState() {
+        Runnable l = stateListener;
+        if (l != null) UI.post(l);
+    }
+
+    static void setStateListener(Runnable listener) {
+        stateListener = listener;
+    }
+
+    private static void onTurnedOff() {
+        clearSelection();
+        closePopup(true);
+        hideCaption();
+        updateSeekButtons();
     }
 
     /** @return status baru. */
     public static boolean toggle() {
-        boolean on = !isEnabled();
-        prefs().edit().putBoolean(KEY_ENABLED, on).apply();
+        boolean on = !enabled;
+        enabled = on;
         if (on) {
             LearnDictionary.loadAsync();
-            startTicking();
             if (!prefs().getBoolean(KEY_HINT_SHOWN, false)) {
                 prefs().edit().putBoolean(KEY_HINT_SHOWN, true).apply();
                 Toast.makeText(Utils.getContext(),
                         "Mode belajar ON. Tahan tombol : untuk pengaturan.", Toast.LENGTH_LONG).show();
             }
         } else {
-            clearSelection();
-            closePopup(true);
-            hideCaption();
+            onTurnedOff();
         }
+        notifyState();
         return on;
     }
 
     /** Dipanggil sekali saat tombol dibuat (pemutar siap). */
     public static void onPlayerReady() {
-        if (isEnabled()) {
-            LearnDictionary.loadAsync();
-            startTicking();
-        }
+        syncOrientation();
+        startTicking();
+    }
+
+    /** Dari hook tampil/sembunyi kontrol pemutar: tombol seek ikut muncul bersama kontrol. */
+    public static void onControlsVisibility(boolean visible) {
+        controlsVisible = visible;
+        UI.post(LearnMode::updateSeekButtons);
     }
 
     // ------------------------------------------------------------ pengaturan
@@ -133,20 +190,48 @@ public final class LearnMode {
         }
     }
 
-    /** Terapkan font, latar, garis tepi, dan bayangan terbaru ke overlay. */
+    /** Terapkan font, latar, garis tepi, bayangan, posisi, dan tombol seek terbaru. */
     static void applyStyle() {
         if (captionView == null) return;
         Context c = captionView.getContext();
         captionView.setTextSize(TypedValue.COMPLEX_UNIT_SP, LearnSettings.fontSp());
-        int a = Math.round(255f * LearnSettings.bgPercent() / 100f);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.argb(a, 0, 0, 0));
-        bg.setCornerRadius(dp(c, 6));
-        captionView.setBackground(bg);
+        captionView.setBackground(null); // latar digambar per baris oleh CaptionText
         int pad = Math.round(LearnSettings.outlinePx() + LearnSettings.shadowPx());
-        captionView.setPadding(dp(c, 10) + pad, dp(c, 4) + pad, dp(c, 10) + pad, dp(c, 4) + pad);
+        captionView.setPadding(dp(c, 10) + pad, dp(c, 3) + pad, dp(c, 10) + pad, dp(c, 3) + pad);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) captionView.getLayoutParams();
+        lp.bottomMargin = dp(c, LearnSettings.bottomDp());
+        captionView.setLayoutParams(lp);
+        updateSeekLabels();
         renderCaption();
         captionView.invalidate();
+    }
+
+    /** Subtitle dimuat ulang dari awal (tombol Refresh di pengaturan). */
+    public static void refreshCaptions() {
+        loadedVideoId = null;
+        transcript = null;
+        cues = null;
+        attempts = 0;
+        lastAttemptAt = 0;
+        notFoundShown = false;
+        userRefresh = true;
+        Toast.makeText(Utils.getContext(), "Memuat ulang subtitle\u2026", Toast.LENGTH_SHORT).show();
+    }
+
+    /** Susun ulang subtitle dari data mentah (setelah pengaturan panjang/tahan diubah). */
+    public static void rebuildCues() {
+        LearnCaptions.Transcript t = transcript;
+        if (t == null) return;
+        try {
+            cues = t.build(LearnSettings.maxChars(), LearnSettings.holdMs());
+        } catch (Exception ex) {
+            Logger.printException(() -> "Susun subtitle gagal", ex);
+        }
+    }
+
+    /** ID video yang sedang diputar (untuk tombol Download di pengaturan). */
+    public static String currentVideoId() {
+        return VideoInformation.getVideoId();
     }
 
     // ------------------------------------------------------------ ticker
@@ -157,10 +242,6 @@ public final class LearnMode {
         UI.post(new Runnable() {
             @Override
             public void run() {
-                if (!isEnabled()) {
-                    ticking = false;
-                    return;
-                }
                 try {
                     tick();
                 } catch (Exception ex) {
@@ -171,30 +252,22 @@ public final class LearnMode {
         });
     }
 
-    private static boolean isLandscape() {
-        Activity a = Utils.getActivity();
-        return a != null
-                && a.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
-    }
-
     private static void tick() {
-        if (popupOpen || settingsOpen) return; // caption sedang ditahan
+        syncOrientation();
+        if (!enabled || !isLandscape()) {
+            if (!shownText.isEmpty() || (bubble != null && bubble.getVisibility() == View.VISIBLE)) hideCaption();
+            updateSeekButtons();
+            return;
+        }
+        if (popupOpen || settingsOpen) return; // subtitle sedang ditahan
 
         String id = VideoInformation.getVideoId();
-        if (id != null && !id.isEmpty() && !id.equals(loadedVideoId)) {
-            loadedVideoId = id;
-            cues = null;
-            lastReportedTime = -1;
-            final String fetchId = id;
-            Utils.runOnBackgroundThread(() -> {
-                List<LearnCaptions.Cue> result = LearnCaptions.fetch(fetchId);
-                if (fetchId.equals(loadedVideoId)) cues = result;
-            });
-        }
+        if (id != null && !id.isEmpty()) ensureTranscript(id);
 
         List<LearnCaptions.Cue> list = cues;
-        if (list == null || list.isEmpty() || !isLandscape()) {
+        if (list == null || list.isEmpty()) {
             hideCaption();
+            updateSeekButtons();
             return;
         }
 
@@ -214,7 +287,72 @@ public final class LearnMode {
             hideCaption();
         } else if (!text.equals(shownText)) {
             showCaption(text);
+        } else if (overlay != null && overlay.getParent() instanceof ViewGroup) {
+            // Pastikan overlay tetap paling atas (YouTube bisa menambah tampilan di atasnya).
+            ViewGroup p = (ViewGroup) overlay.getParent();
+            if (p.indexOfChild(overlay) != p.getChildCount() - 1) overlay.bringToFront();
         }
+        updateSeekButtons();
+    }
+
+    // ------------------------------------------------------------ ambil subtitle (dengan coba ulang)
+
+    private static void ensureTranscript(String id) {
+        if (!id.equals(loadedVideoId)) {
+            loadedVideoId = id;
+            transcript = null;
+            cues = null;
+            attempts = 0;
+            lastAttemptAt = 0;
+            notFoundShown = false;
+            lastReportedTime = -1;
+            hideCaption();
+        }
+        LearnCaptions.Transcript t = transcript;
+        if (t != null && !t.isEmpty()) return;
+        if (fetching) return;
+        long now = SystemClock.uptimeMillis();
+        if (attempts >= MAX_ATTEMPTS) {
+            if (!notFoundShown) {
+                notFoundShown = true;
+                Toast.makeText(Utils.getContext(),
+                        "Subtitle Inggris tidak ditemukan. Coba Refresh subtitle di pengaturan.",
+                        Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if (now - lastAttemptAt < RETRY_GAP_MS) return;
+        fetching = true;
+        attempts++;
+        lastAttemptAt = now;
+        final String fetchId = id;
+        Utils.runOnBackgroundThread(() -> {
+            LearnCaptions.Transcript result;
+            try {
+                result = LearnCaptions.fetch(fetchId);
+            } catch (Exception ex) {
+                Logger.printException(() -> "Ambil subtitle gagal", ex);
+                result = null;
+            }
+            final LearnCaptions.Transcript fr = result;
+            UI.post(() -> {
+                fetching = false;
+                if (!fetchId.equals(loadedVideoId)) return;
+                if (fr != null && !fr.isEmpty()) {
+                    transcript = fr;
+                    rebuildCues();
+                    if (userRefresh) {
+                        userRefresh = false;
+                        List<LearnCaptions.Cue> c = cues;
+                        Toast.makeText(Utils.getContext(),
+                                "Subtitle dimuat: " + (c == null ? 0 : c.size()) + " baris",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                } else if (userRefresh && attempts >= MAX_ATTEMPTS) {
+                    userRefresh = false;
+                }
+            });
+        });
     }
 
     private static long estimateTimeMs() {
@@ -253,8 +391,7 @@ public final class LearnMode {
         FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        cp.bottomMargin = dp(a, 64);
-        cp.leftMargin = cp.rightMargin = dp(a, 48);
+        cp.leftMargin = cp.rightMargin = dp(a, 64);
         overlay.addView(captionView, cp);
 
         bubble = new Bubble(a);
@@ -265,6 +402,11 @@ public final class LearnMode {
         bubble.setVisibility(View.GONE);
         overlay.addView(bubble, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        seekBack = seekButton(a, -1);
+        overlay.addView(seekBack, seekParams(a, Gravity.START | Gravity.CENTER_VERTICAL));
+        seekForward = seekButton(a, +1);
+        overlay.addView(seekForward, seekParams(a, Gravity.END | Gravity.CENTER_VERTICAL));
 
         // Sentuhan yang tidak kena kata/gelembung: kalau popup terbuka -> tutup & lanjut putar.
         // Kalau tidak, dilewatkan (return false) ke pemutar YouTube.
@@ -282,6 +424,50 @@ public final class LearnMode {
         applyStyle();
     }
 
+    private static FrameLayout.LayoutParams seekParams(Context c, int gravity) {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, gravity);
+        lp.leftMargin = lp.rightMargin = dp(c, 28);
+        return lp;
+    }
+
+    private static TextView seekButton(Context c, final int dir) {
+        TextView b = new TextView(c);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        b.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(c, 14), dp(c, 10), dp(c, 14), dp(c, 10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#99000000"));
+        bg.setCornerRadius(dp(c, 22));
+        b.setBackground(bg);
+        b.setVisibility(View.GONE);
+        b.setOnClickListener(v -> {
+            VideoInformation.seekToRelative(dir * LearnSettings.seekMs());
+            lastReportedTime = -1;
+        });
+        return b;
+    }
+
+    private static String seekText() {
+        return String.valueOf(LearnSettings.seekHalfSec() / 2f).replace('.', ',');
+    }
+
+    private static void updateSeekLabels() {
+        if (seekBack == null || seekForward == null) return;
+        seekBack.setText("\u00AB " + seekText() + " dtk");
+        seekForward.setText(seekText() + " dtk \u00BB");
+    }
+
+    private static void updateSeekButtons() {
+        if (seekBack == null || seekForward == null) return;
+        boolean show = enabled && isLandscape() && (controlsVisible || settingsOpen);
+        int vis = show ? View.VISIBLE : View.GONE;
+        seekBack.setVisibility(vis);
+        seekForward.setVisibility(vis);
+    }
+
     private static void showCaption(String text) {
         ensureOverlay();
         if (captionView == null) return;
@@ -289,6 +475,10 @@ public final class LearnMode {
         clearSelection();
         applyStyle();
         captionView.setVisibility(View.VISIBLE);
+        if (overlay.getParent() instanceof ViewGroup) {
+            ViewGroup p = (ViewGroup) overlay.getParent();
+            if (p.indexOfChild(overlay) != p.getChildCount() - 1) overlay.bringToFront();
+        }
     }
 
     private static void hideCaption() {
@@ -395,9 +585,13 @@ public final class LearnMode {
 
     // ------------------------------------------------------------ view khusus
 
-    /** TextView dengan garis tepi (outline): digambar dua kali, garis lalu isi. */
+    /**
+     * TextView dengan latar hitam PER BARIS (seperti CC YouTube) dan garis tepi (outline):
+     * latar digambar dulu, lalu teks dua kali (garis, lalu isi).
+     */
     static final class CaptionText extends TextView {
         volatile boolean strokePass = false;
+        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         CaptionText(Context c) {
             super(c);
@@ -405,12 +599,36 @@ public final class LearnMode {
 
         @Override
         protected void onDraw(Canvas canvas) {
+            drawLineBackgrounds(canvas);
             if (LearnSettings.outlinePx() > 0f) {
                 strokePass = true;
                 super.onDraw(canvas);
                 strokePass = false;
             }
             super.onDraw(canvas);
+        }
+
+        private void drawLineBackgrounds(Canvas canvas) {
+            Layout l = getLayout();
+            int percent = LearnSettings.bgPercent();
+            if (l == null || percent <= 0 || getText().length() == 0) return;
+            bgPaint.setColor(Color.argb(Math.round(255f * percent / 100f), 0, 0, 0));
+            final float ox = getTotalPaddingLeft();
+            final float oy = getTotalPaddingTop();
+            final float padH = dp(getContext(), 6);
+            final float padV = dp(getContext(), 1);
+            final float r = dp(getContext(), 4);
+            final int last = l.getLineCount() - 1;
+            for (int i = 0; i <= last; i++) {
+                float left = l.getLineLeft(i);
+                float right = l.getLineRight(i);
+                if (right <= left) continue;
+                canvas.drawRoundRect(ox + left - padH,
+                        oy + l.getLineTop(i) - (i == 0 ? padV : 0),
+                        ox + right + padH,
+                        oy + l.getLineBottom(i) + (i == last ? padV : 0),
+                        r, r, bgPaint);
+            }
         }
     }
 

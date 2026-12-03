@@ -21,6 +21,7 @@ import android.widget.Toast;
 
 import java.util.List;
 
+import app.morphe.extension.shared.utils.IntentUtils;
 import app.morphe.extension.shared.utils.Logger;
 import app.morphe.extension.shared.utils.Utils;
 
@@ -69,12 +70,40 @@ public final class LearnSettingsDialog {
                         LearnMode.applyStyle();
                     });
 
+            addSlider(root, a, "Posisi subtitle (tinggi dari bawah)", LearnSettings.POS_MIN, LearnSettings.POS_MAX,
+                    LearnSettings.bottomDp(), v -> v + " dp", v -> {
+                        LearnSettings.setBottomDp(v);
+                        LearnMode.applyStyle();
+                    });
+            addSlider(root, a, "Tap to seek (tombol \u00AB \u00BB)", LearnSettings.SEEK_MIN, LearnSettings.SEEK_MAX,
+                    LearnSettings.seekHalfSec(), v -> String.valueOf(v / 2f).replace('.', ',') + " dtk", v -> {
+                        LearnSettings.setSeekHalfSec(v);
+                        LearnMode.applyStyle();
+                    });
+            addSlider(root, a, "Panjang subtitle (kecil = pendek, besar = kalimat utuh)",
+                    LearnSettings.MAXCHARS_MIN, LearnSettings.MAXCHARS_MAX,
+                    LearnSettings.maxChars(), v -> v + " huruf", v -> {
+                        LearnSettings.setMaxChars(v);
+                        LearnMode.rebuildCues();
+                    });
+            addSlider(root, a, "Tahan subtitle setelah kalimat selesai", LearnSettings.HOLD_MIN, LearnSettings.HOLD_MAX,
+                    LearnSettings.holdUnits(), v -> String.valueOf(v / 10f).replace('.', ',') + " dtk", v -> {
+                        LearnSettings.setHoldUnits(v);
+                        LearnMode.rebuildCues();
+                    });
+
+            root.addView(button(a, "Refresh subtitle", v -> {
+                LearnMode.refreshCaptions();
+                d.dismiss();
+            }));
+            root.addView(button(a, "Download (YTDLnis)", v -> download(a)));
             root.addView(button(a, "Riwayat kata", v -> showHistory()));
             root.addView(button(a, "Export Excel", v -> export(a)));
             root.addView(button(a, "Kembalikan tampilan standar", v -> {
                 LearnSettings.resetStyle();
                 d.dismiss();
                 LearnMode.applyStyle();
+                LearnMode.rebuildCues();
                 show();
             }));
             root.addView(button(a, "Tutup", v -> d.dismiss()));
@@ -146,6 +175,20 @@ public final class LearnSettingsDialog {
                     .show();
         }));
         root.addView(button(a, "Tutup", v -> d.dismiss()));
+    }
+
+    private static void download(Activity a) {
+        try {
+            String id = LearnMode.currentVideoId();
+            if (id == null || id.isEmpty()) {
+                Toast.makeText(a, "Video belum terdeteksi.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            IntentUtils.launchExternalDownloader("https://www.youtube.com/watch?v=" + id, "com.deniscerri.ytdl");
+        } catch (Exception ex) {
+            Logger.printException(() -> "Download eksternal gagal", ex);
+            Toast.makeText(a, "YTDLnis tidak bisa dibuka. Pastikan sudah terpasang.", Toast.LENGTH_LONG).show();
+        }
     }
 
     private static void export(Activity a) {

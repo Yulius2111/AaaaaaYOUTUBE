@@ -97,6 +97,7 @@ private const val ADAPTIVE_ICON_MONOCHROME_FILE_NAME =
 private const val DEFAULT_ICON = "youtube"
 
 private val availableIcon = listOf(
+    BrandingIcon("kliktube", "KlikTube", hasAdaptiveLayers = true, hasMonochromeLayers = false),
     BrandingIcon("afn_blue", "AFN Blue", true),
     BrandingIcon("afn_red", "AFN Red", true),
     BrandingIcon("mmt", "MMT", true),
@@ -137,7 +138,7 @@ private val brandingConfig = CustomBrandingConfig(
     originalLauncherIconName = "ic_launcher",
     applicationNameKeys = arrayOf("application_name"),
     originalNameFallback = "YouTube",
-    namePresetLabels = listOf("YouTube", "ReVanced Extended", "RVX", "YouTube RVX"),
+    namePresetLabels = listOf("KlikTube", "YouTube", "ReVanced Extended", "RVX", "YouTube RVX"),
     icons = availableIcon,
     mainActivityName = "com.google.android.apps.youtube.app.watchwhile.MainActivity",
     activityAliasNameWithIntents = $$"com.google.android.youtube.app.honeycomb.Shell$HomeActivity",
@@ -252,12 +253,13 @@ val customBrandingPatch = resourcePatch(
 
     val customNameOption = stringOption(
         key = "customName",
+        default = "KlikTube",
         title = "App name",
         description = "Custom app name.",
     )
     val appIconOption = stringOption(
         key = "appIcon",
-        default = "original",
+        default = "kliktube",
         values = mapOf("Stock" to "original") +
             availableIcon.associate { it.label to it.key } + mapOf("Custom" to "custom"),
         title = "App icon",
@@ -283,7 +285,7 @@ val customBrandingPatch = resourcePatch(
             brandingConfig,
             customNameOption.value?.trim()?.takeIf { it.isNotEmpty() },
             customIconOption.value?.trim()?.takeIf { it.isNotEmpty() },
-            appIconOption.value ?: "original",
+            appIconOption.value ?: "kliktube",
         )
         installYouTubeRvxSettingsIconLayout()
         addPreference(
