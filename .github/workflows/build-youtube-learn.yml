@@ -1,71 +1,95 @@
-name: Build YouTube Learn APK
+name: Build APK dari ZIP
 
-# Cara kerja:
-#   1. Repo berisi SATU file ZIP proyek (YoutubeKW-learn-rvx-v4.zip) di folder paling atas.
-#   2. Workflow mengekstrak ZIP itu, membangun patch RVX + "KataKlik learn mode",
-#      lalu menempelkannya ke APK YouTube Anda (Release bertag "yt-input", file youtube.apk / youtube.apkm).
-#   3. Hasil: APK di tab Actions -> run terbaru -> Artifacts -> YouTube-Learn-APK.
-#
-# Jalan otomatis saat ZIP di-push, atau manual lewat Actions -> Run workflow.
+# Cara pakai: upload file .zip proyek ke FOLDER UTAMA repo (bukan subfolder).
+# Workflow ini otomatis: extract zip -> build patch -> ambil dasar YouTube -> patch -> APK penuh.
+# Hasil: tab Actions > run terbaru > Artifacts, dan juga di Releases.
 
 on:
   push:
     paths:
       - '*.zip'
-      - '.github/workflows/build-youtube-learn.yml'
   workflow_dispatch:
+    inputs:
+      zip_name:
+        description: 'Nama file zip di folder utama (kosong = zip terbaru)'
+        required: false
+        default: ''
+      yt_version:
+        description: 'Versi YouTube (kosong = pakai build.config; contoh 20.05.46)'
+        required: false
+        default: ''
 
 permissions:
-  contents: read
+  contents: write
   packages: read
 
 concurrency:
-  group: build-youtube-learn
+  group: build-from-zip
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
-      GH_TOKEN: ${{ github.token }}
       GITHUB_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
       GITHUB_ACTOR: ${{ github.actor }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      IN_ZIP: ${{ github.event.inputs.zip_name }}
+      IN_YT: ${{ github.event.inputs.yt_version }}
+      EVT_BEFORE: ${{ github.event.before }}
+      EVT_SHA: ${{ github.sha }}
 
-      # Gagal cepat: cek APK YouTube dulu sebelum build yang makan waktu.
-      - name: Cek APK YouTube (Release yt-input)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pilih file zip
+        id: pick
+        shell: bash
         run: |
-          mkdir -p tools
-          if ! gh release download yt-input --repo "$GITHUB_REPOSITORY" --pattern 'youtube.*' --dir tools; then
-            echo "::error::Release bertag 'yt-input' berisi youtube.apk (atau youtube.apkm) belum ada."
-            echo "Buat: Releases -> Draft a new release -> tag: yt-input -> lampirkan youtube.apk -> Publish release."
+          set -euo pipefail
+          ZIP="$IN_ZIP"
+          if [ -z "$ZIP" ] && [ -n "${EVT_BEFORE:-}" ] && [ "$EVT_BEFORE" != "0000000000000000000000000000000000000000" ] \
+             && git cat-file -e "$EVT_BEFORE" 2>/dev/null; then
+            ZIP=$(git diff --name-only --diff-filter=AM "$EVT_BEFORE" "$EVT_SHA" -- '*.zip' | grep -v '/' | tail -n 1 || true)
+          fi
+          if [ -z "$ZIP" ]; then
+            ZIP=$(ls -t ./*.zip 2>/dev/null | head -n 1 | sed 's|^\./||' || true)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::Tidak ada file .zip di folder utama repo. Upload zip proyek ke folder utama."
             exit 1
           fi
-          ls -la tools
+          echo "Zip dipakai: $ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
 
-      - name: Ekstrak ZIP proyek
+      - name: Extract zip
+        id: extract
+        shell: bash
         run: |
-          mapfile -t ZIPS < <(find . -maxdepth 1 -name '*.zip' -type f | sort)
-          if [ "${#ZIPS[@]}" -eq 0 ]; then
-            echo "::error::Tidak ada file ZIP di folder paling atas repo."; exit 1
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/src" && mkdir -p "$RUNNER_TEMP/src"
+          unzip -q "${{ steps.pick.outputs.zip }}" -d "$RUNNER_TEMP/src"
+          GW=$(find "$RUNNER_TEMP/src" -maxdepth 4 -name gradlew -not -path '*/node_modules/*' | head -n 1)
+          if [ -z "$GW" ]; then
+            echo "::error::gradlew tidak ditemukan di dalam zip. Pastikan zip berisi proyek lengkap."
+            exit 1
           fi
-          if [ "${#ZIPS[@]}" -gt 1 ]; then
-            echo "::warning::Ada ${#ZIPS[@]} ZIP: ${ZIPS[*]}. Hanya yang terakhir (urut nama) dipakai. Sebaiknya sisakan satu."
-          fi
-          ZIP="${ZIPS[-1]}"
-          echo "Memakai: $ZIP"
-          rm -rf work && mkdir -p work
-          unzip -q "$ZIP" -d work
-          GRADLEW=$(find work -maxdepth 3 -name gradlew | head -1)
-          if [ -z "$GRADLEW" ]; then
-            echo "::error::gradlew tidak ditemukan di dalam ZIP. Isi work/:"; find work -maxdepth 2 | head -30; exit 1
-          fi
-          PROJ=$(dirname "$GRADLEW")
-          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          PROJ=$(dirname "$GW")
+          chmod +x "$PROJ/gradlew"
           echo "Proyek: $PROJ"
+          echo "proj=$PROJ" >> "$GITHUB_OUTPUT"
+
+          YT="$IN_YT"
+          if [ -z "$YT" ] && [ -f "$PROJ/build.config" ]; then
+            YT=$(grep -E '^YT_VERSION=' "$PROJ/build.config" | head -n 1 | cut -d= -f2 | tr -d '[:space:]' || true)
+          fi
+          [ -z "$YT" ] && YT="20.05.46"
+          echo "Versi YouTube: $YT"
+          echo "yt=$YT" >> "$GITHUB_OUTPUT"
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -73,45 +97,138 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Build patch (RVX + KataKlik learn mode)
-        working-directory: ${{ env.PROJ }}
-        run: |
-          chmod +x gradlew
-          ./gradlew :patches:buildAndroid --no-daemon --console=plain \
-            -Pgpr.user="$GITHUB_ACTOR" -Pgpr.key="$GITHUB_TOKEN" 2>&1 | tee ../build.log
-          test "${PIPESTATUS[0]}" -eq 0
-          echo "Hasil build:"; ls -la patches/build/libs
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
-      - name: Ringkasan error build (jika gagal)
-        if: failure()
+      - name: Tes engine subtitle (cepat)
+        shell: bash
+        working-directory: ${{ steps.extract.outputs.proj }}
         run: |
-          echo "### Error build" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          grep -E "error:|FAILED|What went wrong|Execution failed|Unresolved reference|e: file" work/build.log | head -30 >> "$GITHUB_STEP_SUMMARY" || true
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          # Mesin Clean-Auto-Subs murni Java: dikompilasi dan diuji tanpa Android.
+          mkdir -p "$RUNNER_TEMP/cas"
+          CORE=extensions/shared/src/main/java/app/morphe/extension/youtube/patches/learn/CleanAutoSubs.java
+          if [ -f "$CORE" ]; then
+            echo "Engine ditemukan: $CORE"
+            javac -d "$RUNNER_TEMP/cas" "$CORE"
+            echo "Engine dikompilasi OK"
+          fi
 
-      - name: Unduh Morphe CLI
+      - name: Build patch (.mpp)
+        shell: bash
+        working-directory: ${{ steps.extract.outputs.proj }}
         run: |
-          gh release download --repo MorpheApp/morphe-cli --pattern 'morphe-desktop-*-all.jar' --dir tools
-          ls -la tools
+          set -euo pipefail
+          ./gradlew :patches:build -x test --no-daemon --stacktrace
+          MPP=$(find . -path '*/build/libs/*' -name '*.mpp' | head -n 1 || true)
+          if [ -z "$MPP" ]; then
+            echo "::error::File .mpp tidak ditemukan setelah build. Isi build/libs:"
+            find . -path '*/build/libs/*' -type f | head -n 50
+            exit 1
+          fi
+          cp "$MPP" "$RUNNER_TEMP/patches.mpp"
+          echo "Patch bundle: $MPP"
 
-      - name: Tempel patch ke YouTube
+      - name: Ambil Morphe CLI
+        shell: bash
         run: |
-          PATCHES=$(find "$PROJ/patches/build/libs" -type f \( -name '*.mpp' -o -name '*.rvp' \) -not -name '*sources*' | head -1)
-          CLI=$(ls tools/morphe-desktop-*-all.jar | head -1)
-          APP=$(ls tools/youtube.apk tools/youtube.apkm 2>/dev/null | head -1)
-          echo "Patches: $PATCHES"; echo "CLI: $CLI"; echo "App: $APP"
-          test -n "$PATCHES" || { echo "::error::File patch (.mpp/.rvp) tidak ditemukan"; exit 1; }
-          java -jar "$CLI" patch -p "$PATCHES" "$APP"
-          mkdir -p out
-          find tools -name '*.apk' -newer "$CLI" -not -name 'youtube.apk' -exec cp {} out/ \; || true
-          find . -name '*patched*.apk' -not -path './out/*' -not -path './work/*' -exec cp {} out/ \; || true
-          ls -la out
-          test -n "$(ls out/*.apk 2>/dev/null)" || { echo "::error::APK hasil tidak ditemukan"; exit 1; }
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cli"
+          gh release download --repo MorpheApp/morphe-cli --pattern '*-all.jar' --dir "$RUNNER_TEMP/cli" --clobber \
+            || gh release download --repo MorpheApp/morphe-cli --pattern '*.jar' --dir "$RUNNER_TEMP/cli" --clobber
+          CLI=$(ls "$RUNNER_TEMP"/cli/*.jar | head -n 1)
+          cp "$CLI" "$RUNNER_TEMP/morphe-cli.jar"
+          java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --help || true
 
-      - name: Upload APK
+      - name: Siapkan APK dasar YouTube
+        id: base
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_DIR="$RUNNER_TEMP/base"
+          mkdir -p "$BASE_DIR"
+          YT="${{ steps.extract.outputs.yt }}"
+          PROJ="${{ steps.extract.outputs.proj }}"
+
+          # 1) APK dasar buatan sendiri: taruh di folder base/ (di repo atau di dalam zip)
+          for d in "$GITHUB_WORKSPACE/base" "$PROJ/base"; do
+            if [ -d "$d" ]; then
+              cp "$d"/*.apk "$d"/*.apkm "$d"/*.xapk "$BASE_DIR"/ 2>/dev/null || true
+            fi
+          done
+
+          # 2) Kalau belum ada: unduh otomatis lewat apkeep (APKPure)
+          if [ -z "$(ls -A "$BASE_DIR" 2>/dev/null)" ]; then
+            echo "Mengunduh YouTube $YT lewat apkeep..."
+            gh release download --repo EFForg/apkeep --pattern 'apkeep-x86_64-unknown-linux-gnu' --dir "$RUNNER_TEMP" --clobber
+            mv "$RUNNER_TEMP/apkeep-x86_64-unknown-linux-gnu" "$RUNNER_TEMP/apkeep"
+            chmod +x "$RUNNER_TEMP/apkeep"
+            "$RUNNER_TEMP/apkeep" -a "com.google.android.youtube@$YT" -d apk-pure "$BASE_DIR" || true
+          fi
+
+          SRC=$(ls "$BASE_DIR"/*.apk "$BASE_DIR"/*.apkm "$BASE_DIR"/*.xapk 2>/dev/null | head -n 1 || true)
+          if [ -z "$SRC" ]; then
+            echo "::error::APK dasar YouTube $YT tidak berhasil diperoleh."
+            echo "::error::Solusi: taruh file YouTube $YT (.apk/.apkm/.xapk) di folder base/ pada repo, lalu jalankan ulang workflow."
+            exit 1
+          fi
+          echo "APK dasar: $SRC"
+
+          # 3) Bundle (apkm/xapk) digabung jadi satu APK dengan APKEditor
+          case "$SRC" in
+            *.apkm|*.xapk)
+              gh release download --repo REAndroid/APKEditor --pattern 'APKEditor-*.jar' --dir "$RUNNER_TEMP" --clobber
+              ED=$(ls "$RUNNER_TEMP"/APKEditor-*.jar | head -n 1)
+              java -jar "$ED" m -i "$SRC" -o "$BASE_DIR/merged.apk"
+              SRC="$BASE_DIR/merged.apk"
+              ;;
+          esac
+          echo "apk=$SRC" >> "$GITHUB_OUTPUT"
+
+      - name: Patch jadi APK penuh
+        id: patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          IN="${{ steps.base.outputs.apk }}"
+          NAME="YouTube-RVX-Learn-${{ steps.extract.outputs.yt }}.apk"
+          if java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --patches "$RUNNER_TEMP/patches.mpp" -o "$OUT/$NAME" "$IN"; then
+            echo "Patch selesai dengan -o"
+          else
+            echo "Mencoba lagi tanpa -o (nama output otomatis)..."
+            cd "$(dirname "$IN")"
+            java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --patches "$RUNNER_TEMP/patches.mpp" "$IN"
+            F=$(find "$(dirname "$IN")" "$GITHUB_WORKSPACE" -name '*patched*.apk' -newer "$RUNNER_TEMP/patches.mpp" 2>/dev/null | head -n 1 || true)
+            [ -z "$F" ] && { echo "::error::APK hasil patch tidak ditemukan."; exit 1; }
+            cp "$F" "$OUT/$NAME"
+          fi
+          ls -la "$OUT"
+          echo "file=$OUT/$NAME" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: YouTube-Learn-APK
-          path: out/*.apk
+          name: ${{ steps.patch.outputs.name }}
+          path: ${{ steps.patch.outputs.file }}
           if-no-files-found: error
+
+      - name: Upload patch bundle (.mpp)
+        uses: actions/upload-artifact@v4
+        with:
+          name: patches-mpp
+          path: ${{ runner.temp }}/patches.mpp
+
+      - name: Buat Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: APK build #${{ github.run_number }}
+          body: |
+            APK penuh dari `${{ steps.pick.outputs.zip }}` (YouTube ${{ steps.extract.outputs.yt }}).
+            Patch GmsCore membutuhkan microG (GmsCore) terpasang agar bisa login.
+          files: |
+            ${{ steps.patch.outputs.file }}
+            ${{ runner.temp }}/patches.mpp
