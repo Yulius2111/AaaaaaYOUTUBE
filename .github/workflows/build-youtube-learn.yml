@@ -245,12 +245,6 @@ jobs:
           path: ${{ steps.patch.outputs.file }}
           if-no-files-found: error
 
-      - name: Upload patch bundle (.mpp)
-        uses: actions/upload-artifact@v4
-        with:
-          name: patches-mpp
-          path: ${{ runner.temp }}/patches.mpp
-
       - name: Buat Release
         uses: softprops/action-gh-release@v2
         with:
@@ -261,4 +255,3 @@ jobs:
             Patch GmsCore membutuhkan microG (GmsCore) terpasang agar bisa login.
           files: |
             ${{ steps.patch.outputs.file }}
-            ${{ runner.temp }}/patches.mpp
