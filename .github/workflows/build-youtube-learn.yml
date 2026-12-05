@@ -100,18 +100,17 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Tes engine subtitle (cepat)
+      - name: Tes engine subtitle (Python asli, cepat)
         shell: bash
         working-directory: ${{ steps.extract.outputs.proj }}
         run: |
           set -euo pipefail
-          # Mesin Clean-Auto-Subs murni Java: dikompilasi dan diuji tanpa Android.
-          mkdir -p "$RUNNER_TEMP/cas"
-          CORE=extensions/shared/src/main/java/app/morphe/extension/youtube/patches/learn/CleanAutoSubs.java
-          if [ -f "$CORE" ]; then
-            echo "Engine ditemukan: $CORE"
-            javac -d "$RUNNER_TEMP/cas" "$CORE"
-            echo "Engine dikompilasi OK"
+          # Engine ASLI Clean-Auto-Subs (Python) dijalankan lewat cas_driver.py, plus cek bahwa
+          # PyEngineSource.java (yang ikut di APK) sama persis dengan engines/python/*.py.
+          if [ -f tests/engine/run_engine_test.py ]; then
+            python3 tests/engine/run_engine_test.py
+          else
+            echo "tests/engine/run_engine_test.py tidak ada, dilewati"
           fi
 
       - name: Build patch (.mpp)
