@@ -152,27 +152,38 @@ jobs:
           # 1) APK dasar buatan sendiri: taruh di folder base/ (di repo atau di dalam zip)
           for d in "$GITHUB_WORKSPACE/base" "$PROJ/base"; do
             if [ -d "$d" ]; then
-              cp "$d"/*.apk "$d"/*.apkm "$d"/*.xapk "$BASE_DIR"/ 2>/dev/null || true
+              cp "$d"/*.apk "$d"/*.apkm "$d"/*.xapk "$d"/*.apks "$BASE_DIR"/ 2>/dev/null || true
             fi
           done
 
-          # 1b) YouTube asli yang sudah kamu taruh di RELEASE repo ini (.apk/.apkm/.xapk).
+          # 1b) YouTube asli yang sudah kamu taruh di RELEASE repo ini (tag "yt-input" diutamakan).
           #     Hasil build sendiri (YouTube-RVX-Learn-*, *patched*, patches.mpp) dilewati.
           if [ -z "$(ls -A "$BASE_DIR" 2>/dev/null)" ]; then
             echo "Mencari YouTube dasar di Release repo ini..."
             gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[].assets[] | [.id, .name] | @tsv' > "$RUNNER_TEMP/assets.tsv" || true
-            CAND=$(grep -iE '\.(apk|apkm|xapk)$' "$RUNNER_TEMP/assets.tsv" \
-              | grep -viE 'RVX-Learn|patched|revanced|morphe' || true)
-            echo "Kandidat:"; echo "${CAND:-(tidak ada)}"
-            PICK=$(echo "$CAND" | grep -F "$YT" | head -n 1 || true)
-            [ -z "$PICK" ] && PICK=$(echo "$CAND" | head -n 1 || true)
+              --jq '.[] | .tag_name as $t | .assets[] | [$t, .id, .name] | @tsv' > "$RUNNER_TEMP/assets.tsv" || true
+            echo "Semua aset Release:"; cat "$RUNNER_TEMP/assets.tsv" || true
+            SKIP='RVX-Learn|patched|revanced|morphe|\.mpp$|\.ya?ml$|\.md$|\.txt$|\.json$'
+            EXT='\.(apk|apkm|xapk|apks)$'
+            # kolom: tag, id, nama (nama di kolom terakhir). Urutan: (a) tag yt-input + ekstensi apk, (b) tag yt-input apa saja, (c) tag lain + ekstensi apk
+            PICK=$( (awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -iE "$EXT" | grep -viE "$SKIP" | grep -F "$YT" || true) | head -n 1)
+            [ -z "$PICK" ] && PICK=$( (awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -iE "$EXT" | grep -viE "$SKIP" || true) | head -n 1)
+            [ -z "$PICK" ] && PICK=$( (awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" || true) | head -n 1)
+            [ -z "$PICK" ] && PICK=$( (grep -iE "$EXT" "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" | grep -F "$YT" || true) | head -n 1)
+            [ -z "$PICK" ] && PICK=$( (grep -iE "$EXT" "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" || true) | head -n 1)
             if [ -n "$PICK" ]; then
-              AID=$(echo "$PICK" | cut -f1)
-              ANAME=$(echo "$PICK" | cut -f2)
+              AID=$(echo "$PICK" | cut -f2)
+              ANAME=$(echo "$PICK" | cut -f3)
               echo "Memakai dari Release: $ANAME"
-              gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$AID" > "$BASE_DIR/$ANAME"
+              # aset tanpa ekstensi apk dianggap bundle (.apkm) supaya digabung APKEditor
+              case "$ANAME" in
+                *.apk|*.apkm|*.xapk|*.apks) DST="$BASE_DIR/$ANAME" ;;
+                *) DST="$BASE_DIR/$ANAME.apkm" ;;
+              esac
+              gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$AID" > "$DST"
               ls -la "$BASE_DIR"
+            else
+              echo "Tidak ada aset YouTube yang cocok di Release."
             fi
           fi
 
@@ -185,7 +196,7 @@ jobs:
             "$RUNNER_TEMP/apkeep" -a "com.google.android.youtube@$YT" -d apk-pure "$BASE_DIR" || true
           fi
 
-          SRC=$(ls "$BASE_DIR"/*.apk "$BASE_DIR"/*.apkm "$BASE_DIR"/*.xapk 2>/dev/null | head -n 1 || true)
+          SRC=$(ls "$BASE_DIR"/*.apk "$BASE_DIR"/*.apkm "$BASE_DIR"/*.xapk "$BASE_DIR"/*.apks 2>/dev/null | head -n 1 || true)
           if [ -z "$SRC" ]; then
             echo "::error::APK dasar YouTube $YT tidak berhasil diperoleh."
             echo "::error::Solusi: upload file YouTube $YT (.apk/.apkm/.xapk) sebagai aset di Release repo (jangan pakai nama RVX-Learn/patched), atau taruh di folder base/, lalu jalankan ulang workflow."
@@ -195,7 +206,7 @@ jobs:
 
           # 3) Bundle (apkm/xapk) digabung jadi satu APK dengan APKEditor
           case "$SRC" in
-            *.apkm|*.xapk)
+            *.apkm|*.xapk|*.apks)
               gh release download --repo REAndroid/APKEditor --pattern 'APKEditor-*.jar' --dir "$RUNNER_TEMP" --clobber
               ED=$(ls "$RUNNER_TEMP"/APKEditor-*.jar | head -n 1)
               java -jar "$ED" m -i "$SRC" -o "$BASE_DIR/merged.apk"
