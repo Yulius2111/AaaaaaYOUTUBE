@@ -156,7 +156,27 @@ jobs:
             fi
           done
 
-          # 2) Kalau belum ada: unduh otomatis lewat apkeep (APKPure)
+          # 1b) YouTube asli yang sudah kamu taruh di RELEASE repo ini (.apk/.apkm/.xapk).
+          #     Hasil build sendiri (YouTube-RVX-Learn-*, *patched*, patches.mpp) dilewati.
+          if [ -z "$(ls -A "$BASE_DIR" 2>/dev/null)" ]; then
+            echo "Mencari YouTube dasar di Release repo ini..."
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[].assets[] | [.id, .name] | @tsv' > "$RUNNER_TEMP/assets.tsv" || true
+            CAND=$(grep -iE '\.(apk|apkm|xapk)$' "$RUNNER_TEMP/assets.tsv" \
+              | grep -viE 'RVX-Learn|patched|revanced|morphe' || true)
+            echo "Kandidat:"; echo "${CAND:-(tidak ada)}"
+            PICK=$(echo "$CAND" | grep -F "$YT" | head -n 1 || true)
+            [ -z "$PICK" ] && PICK=$(echo "$CAND" | head -n 1 || true)
+            if [ -n "$PICK" ]; then
+              AID=$(echo "$PICK" | cut -f1)
+              ANAME=$(echo "$PICK" | cut -f2)
+              echo "Memakai dari Release: $ANAME"
+              gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$AID" > "$BASE_DIR/$ANAME"
+              ls -la "$BASE_DIR"
+            fi
+          fi
+
+          # 2) Kalau masih belum ada: coba unduh otomatis lewat apkeep (APKPure; sering ditolak)
           if [ -z "$(ls -A "$BASE_DIR" 2>/dev/null)" ]; then
             echo "Mengunduh YouTube $YT lewat apkeep..."
             gh release download --repo EFForg/apkeep --pattern 'apkeep-x86_64-unknown-linux-gnu' --dir "$RUNNER_TEMP" --clobber
@@ -168,7 +188,7 @@ jobs:
           SRC=$(ls "$BASE_DIR"/*.apk "$BASE_DIR"/*.apkm "$BASE_DIR"/*.xapk 2>/dev/null | head -n 1 || true)
           if [ -z "$SRC" ]; then
             echo "::error::APK dasar YouTube $YT tidak berhasil diperoleh."
-            echo "::error::Solusi: taruh file YouTube $YT (.apk/.apkm/.xapk) di folder base/ pada repo, lalu jalankan ulang workflow."
+            echo "::error::Solusi: upload file YouTube $YT (.apk/.apkm/.xapk) sebagai aset di Release repo (jangan pakai nama RVX-Learn/patched), atau taruh di folder base/, lalu jalankan ulang workflow."
             exit 1
           fi
           echo "APK dasar: $SRC"
