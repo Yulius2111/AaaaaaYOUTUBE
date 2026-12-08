@@ -114,7 +114,7 @@ jobs:
           fi
 
       - name: Siapkan ML Kit tertanam (native + manifest dari mlkit-pack)
-        # Kalau langkah ini gagal, build TETAP lanjut tanpa ML Kit tertanam (terjemahan memakai cadangan Kamus Notif).
+        # Kalau langkah ini gagal, build TETAP lanjut tanpa ML Kit tertanam (terjemahan tidak aktif).
         continue-on-error: true
         shell: bash
         working-directory: ${{ steps.extract.outputs.proj }}
@@ -234,6 +234,23 @@ jobs:
           esac
           echo "apk=$SRC" >> "$GITHUB_OUTPUT"
 
+      - name: Ambil keystore penanda tangan (supaya APK baru bisa menimpa yang lama)
+        id: ks
+        shell: bash
+        run: |
+          # Tanpa keystore tetap, setiap build ditandatangani kunci acak baru, dan Android menolak memasang
+          # di atas versi sebelumnya ("package conflicts with an existing package").
+          mkdir -p "$RUNNER_TEMP/ks"
+          gh release download signing --repo "$GITHUB_REPOSITORY" --pattern 'learn.keystore' \
+            --dir "$RUNNER_TEMP/ks" --clobber 2>/dev/null \
+            && echo "Keystore lama dipakai" || echo "Belum ada keystore: dibuat baru di build ini"
+          if java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --help 2>&1 | grep -q -- '--keystore'; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::morphe-cli tidak punya opsi --keystore; APK tetap ditandatangani kunci acak."
+            echo "supported=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Patch jadi APK penuh
         id: patch
         shell: bash
@@ -243,12 +260,16 @@ jobs:
           mkdir -p "$OUT"
           IN="${{ steps.base.outputs.apk }}"
           NAME="YouTube-RVX-Learn-${{ steps.extract.outputs.yt }}.apk"
-          if java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --patches "$RUNNER_TEMP/patches.mpp" -o "$OUT/$NAME" "$IN"; then
+          KS_ARGS=()
+          if [ "${{ steps.ks.outputs.supported }}" = "true" ]; then
+            KS_ARGS=(--keystore="$RUNNER_TEMP/ks/learn.keystore")
+          fi
+          if java -jar "$RUNNER_TEMP/morphe-cli.jar" patch "${KS_ARGS[@]}" --patches "$RUNNER_TEMP/patches.mpp" -o "$OUT/$NAME" "$IN"; then
             echo "Patch selesai dengan -o"
           else
             echo "Mencoba lagi tanpa -o (nama output otomatis)..."
             cd "$(dirname "$IN")"
-            java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --patches "$RUNNER_TEMP/patches.mpp" "$IN"
+            java -jar "$RUNNER_TEMP/morphe-cli.jar" patch "${KS_ARGS[@]}" --patches "$RUNNER_TEMP/patches.mpp" "$IN"
             F=$(find "$(dirname "$IN")" "$GITHUB_WORKSPACE" -name '*patched*.apk' -newer "$RUNNER_TEMP/patches.mpp" 2>/dev/null | head -n 1 || true)
             [ -z "$F" ] && { echo "::error::APK hasil patch tidak ditemukan."; exit 1; }
             cp "$F" "$OUT/$NAME"
@@ -257,13 +278,30 @@ jobs:
           echo "file=$OUT/$NAME" >> "$GITHUB_OUTPUT"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
 
+      - name: Simpan keystore (sekali, untuk build berikutnya)
+        if: steps.ks.outputs.supported == 'true'
+        shell: bash
+        run: |
+          KS="$RUNNER_TEMP/ks/learn.keystore"
+          if [ ! -f "$KS" ]; then
+            echo "::warning::Keystore tidak ditemukan setelah patch; tidak disimpan."
+            exit 0
+          fi
+          if gh release view signing --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release 'signing' sudah ada; keystore lama tetap dipakai."
+          else
+            gh release create signing "$KS" --repo "$GITHUB_REPOSITORY" \
+              --title "signing (JANGAN DIHAPUS)" \
+              --notes "Keystore penanda tangan APK. Dipakai otomatis oleh workflow supaya update bisa menimpa versi lama. Jangan dihapus."
+          fi
+
       - name: Cek ML Kit di APK hasil
         shell: bash
         run: |
           set +e
           F="${{ steps.patch.outputs.file }}"
           echo "== Dex ML Kit di assets APK =="
-          unzip -l "$F" | grep -E 'assets/kataklik-mlkit/' || echo "TIDAK ADA dex ML Kit di APK (ML Kit tertanam tidak aktif; pakai cadangan Kamus Notif)"
+          unzip -l "$F" | grep -E 'assets/kataklik-mlkit/' || echo "TIDAK ADA dex ML Kit di APK (ML Kit tertanam tidak aktif)"
           echo "== Library native ML Kit di APK =="
           unzip -l "$F" | grep -E 'lib/[^/]+/lib.*(translate|mlkit|tflite|odml|nlp)' || echo "TIDAK ADA .so ML Kit di APK"
           echo "== Komponen ML Kit di manifest (dari .mpp) =="
