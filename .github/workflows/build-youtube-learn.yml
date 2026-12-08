@@ -158,81 +158,119 @@ jobs:
           cp "$CLI" "$RUNNER_TEMP/morphe-cli.jar"
           java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --help || true
 
-      - name: Siapkan APK dasar YouTube
+      - name: Siapkan APK dasar YouTube (versi DIPERIKSA, harus sama dengan YT_VERSION)
         id: base
         shell: bash
         run: |
           set -euo pipefail
           BASE_DIR="$RUNNER_TEMP/base"
-          mkdir -p "$BASE_DIR"
+          mkdir -p "$BASE_DIR/dl"
           YT="${{ steps.extract.outputs.yt }}"
           PROJ="${{ steps.extract.outputs.proj }}"
+          AAPT2=$(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          echo "Versi yang diminta: $YT | aapt2: ${AAPT2:-tidak ada}"
+          SEEN=""
+          ED=""
+          FOUND=""
 
-          # 1) APK dasar buatan sendiri: taruh di folder base/ (di repo atau di dalam zip)
-          for d in "$GITHUB_WORKSPACE/base" "$PROJ/base"; do
-            if [ -d "$d" ]; then
-              cp "$d"/*.apk "$d"/*.apkm "$d"/*.xapk "$d"/*.apks "$BASE_DIR"/ 2>/dev/null || true
+          badging() { "$AAPT2" dump badging "$1" 2>/dev/null || true; }
+          apk_ver() { badging "$1" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1; }
+          apk_pkg() { badging "$1" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1; }
+
+          # Coba satu berkas kandidat. Sukses (return 0) hanya kalau versi aslinya = YT; hasilnya di FOUND.
+          try_file() {
+            local f="$1" apk="$1" v=""
+            case "$f" in
+              *.apkm|*.xapk|*.apks)
+                if [ -z "$ED" ]; then
+                  gh release download --repo REAndroid/APKEditor --pattern 'APKEditor-*.jar' --dir "$RUNNER_TEMP" --clobber
+                  ED=$(ls "$RUNNER_TEMP"/APKEditor-*.jar | head -n 1)
+                fi
+                apk="$BASE_DIR/merged-$(basename "$f").apk"
+                if ! java -jar "$ED" m -i "$f" -o "$apk" >/dev/null 2>&1; then
+                  SEEN="$SEEN\n$(basename "$f") -> gagal digabung"
+                  return 1
+                fi
+                ;;
+            esac
+            if [ -z "$AAPT2" ]; then
+              echo "::warning::aapt2 tidak ada, versi $(basename "$f") tidak bisa diperiksa; dipakai apa adanya."
+              FOUND="$apk"
+              return 0
             fi
+            v=$(apk_ver "$apk")
+            SEEN="$SEEN\n$(basename "$f") -> ${v:-?}"
+            if [ "$v" = "$YT" ]; then
+              FOUND="$apk"
+              return 0
+            fi
+            return 1
+          }
+
+          # 1) folder base/ (di repo atau di dalam zip)
+          for d in "$GITHUB_WORKSPACE/base" "$PROJ/base"; do
+            [ -d "$d" ] || continue
+            for f in "$d"/*.apk "$d"/*.apkm "$d"/*.xapk "$d"/*.apks; do
+              [ -f "$f" ] || continue
+              [ -z "$FOUND" ] || break
+              try_file "$f" || true
+            done
           done
 
-          # 1b) YouTube asli yang sudah kamu taruh di RELEASE repo ini (tag "yt-input" diutamakan).
-          #     Hasil build sendiri (YouTube-RVX-Learn-*, *patched*, patches.mpp) dilewati.
-          if [ -z "$(ls -A "$BASE_DIR" 2>/dev/null)" ]; then
-            echo "Mencari YouTube dasar di Release repo ini..."
+          # 2) aset di Release repo ini. Urutan: tag yt-input + nama memuat versi, lalu nama memuat versi di tag lain,
+          #    lalu sisanya. Setiap kandidat diunduh lalu diperiksa versi aslinya; yang tidak cocok dilewati.
+          if [ -z "$FOUND" ]; then
+            echo "Mencari YouTube $YT di Release repo ini..."
             gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
               --jq '.[] | .tag_name as $t | .assets[] | [$t, .id, .name] | @tsv' > "$RUNNER_TEMP/assets.tsv" || true
             echo "Semua aset Release:"; cat "$RUNNER_TEMP/assets.tsv" || true
-            SKIP='RVX-Learn|patched|revanced|morphe|\.mpp$|\.ya?ml$|\.md$|\.txt$|\.json$'
+            SKIP='RVX-Learn|patched|revanced|morphe|\.mpp$|\.ya?ml$|\.md$|\.txt$|\.json$|\.keystore$'
             EXT='\.(apk|apkm|xapk|apks)$'
-            # kolom: tag, id, nama (nama di kolom terakhir). Urutan: (a) tag yt-input + ekstensi apk, (b) tag yt-input apa saja, (c) tag lain + ekstensi apk
-            PICK=$( (awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -iE "$EXT" | grep -viE "$SKIP" | grep -F "$YT" || true) | head -n 1)
-            [ -z "$PICK" ] && PICK=$( (awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -iE "$EXT" | grep -viE "$SKIP" || true) | head -n 1)
-            [ -z "$PICK" ] && PICK=$( (awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" || true) | head -n 1)
-            [ -z "$PICK" ] && PICK=$( (grep -iE "$EXT" "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" | grep -F "$YT" || true) | head -n 1)
-            [ -z "$PICK" ] && PICK=$( (grep -iE "$EXT" "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" || true) | head -n 1)
-            if [ -n "$PICK" ]; then
-              AID=$(echo "$PICK" | cut -f2)
-              ANAME=$(echo "$PICK" | cut -f3)
-              echo "Memakai dari Release: $ANAME"
-              # aset tanpa ekstensi apk dianggap bundle (.apkm) supaya digabung APKEditor
+            {
+              awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -iE "$EXT" | grep -viE "$SKIP" | grep -F "$YT" || true
+              grep -iE "$EXT" "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" | grep -F "$YT" || true
+              awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" || true
+              grep -iE "$EXT" "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" || true
+            } | awk -F'\t' '!seen[$2]++' | head -n 6 > "$RUNNER_TEMP/cands.tsv" || true
+            while IFS=$'\t' read -r TAG AID ANAME; do
+              [ -n "${AID:-}" ] || continue
               case "$ANAME" in
-                *.apk|*.apkm|*.xapk|*.apks) DST="$BASE_DIR/$ANAME" ;;
-                *) DST="$BASE_DIR/$ANAME.apkm" ;;
+                *.apk|*.apkm|*.xapk|*.apks) N="$ANAME" ;;
+                *) N="$ANAME.apkm" ;;
               esac
-              gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$AID" > "$DST"
-              ls -la "$BASE_DIR"
-            else
-              echo "Tidak ada aset YouTube yang cocok di Release."
+              echo "Mengunduh kandidat: $ANAME"
+              gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$AID" > "$BASE_DIR/dl/$N"
+              if try_file "$BASE_DIR/dl/$N"; then break; fi
+            done < "$RUNNER_TEMP/cands.tsv"
+          fi
+
+          # 3) terakhir: apkeep (APKPure; sering ditolak)
+          if [ -z "$FOUND" ]; then
+            echo "Mengunduh YouTube $YT lewat apkeep..."
+            gh release download --repo EFForg/apkeep --pattern 'apkeep-x86_64-unknown-linux-gnu' --dir "$RUNNER_TEMP" --clobber || true
+            if [ -f "$RUNNER_TEMP/apkeep-x86_64-unknown-linux-gnu" ]; then
+              mv "$RUNNER_TEMP/apkeep-x86_64-unknown-linux-gnu" "$RUNNER_TEMP/apkeep"
+              chmod +x "$RUNNER_TEMP/apkeep"
+              mkdir -p "$BASE_DIR/apkeep"
+              "$RUNNER_TEMP/apkeep" -a "com.google.android.youtube@$YT" -d apk-pure "$BASE_DIR/apkeep" || true
+              for f in "$BASE_DIR"/apkeep/*; do
+                [ -f "$f" ] || continue
+                [ -z "$FOUND" ] || break
+                try_file "$f" || true
+              done
             fi
           fi
 
-          # 2) Kalau masih belum ada: coba unduh otomatis lewat apkeep (APKPure; sering ditolak)
-          if [ -z "$(ls -A "$BASE_DIR" 2>/dev/null)" ]; then
-            echo "Mengunduh YouTube $YT lewat apkeep..."
-            gh release download --repo EFForg/apkeep --pattern 'apkeep-x86_64-unknown-linux-gnu' --dir "$RUNNER_TEMP" --clobber
-            mv "$RUNNER_TEMP/apkeep-x86_64-unknown-linux-gnu" "$RUNNER_TEMP/apkeep"
-            chmod +x "$RUNNER_TEMP/apkeep"
-            "$RUNNER_TEMP/apkeep" -a "com.google.android.youtube@$YT" -d apk-pure "$BASE_DIR" || true
-          fi
-
-          SRC=$(ls "$BASE_DIR"/*.apk "$BASE_DIR"/*.apkm "$BASE_DIR"/*.xapk "$BASE_DIR"/*.apks 2>/dev/null | head -n 1 || true)
-          if [ -z "$SRC" ]; then
-            echo "::error::APK dasar YouTube $YT tidak berhasil diperoleh."
-            echo "::error::Solusi: upload file YouTube $YT (.apk/.apkm/.xapk) sebagai aset di Release repo (jangan pakai nama RVX-Learn/patched), atau taruh di folder base/, lalu jalankan ulang workflow."
+          if [ -z "$FOUND" ]; then
+            echo "::error::Tidak ada APK dasar YouTube versi $YT. Yang ditemukan (nama -> versi asli):"
+            printf '%b\n' "$SEEN"
+            echo "::error::Upload YouTube $YT (.apk/.apkm/.xapk) ke Release repo (tag yt-input) atau folder base/, lalu jalankan ulang."
             exit 1
           fi
-          echo "APK dasar: $SRC"
-
-          # 3) Bundle (apkm/xapk) digabung jadi satu APK dengan APKEditor
-          case "$SRC" in
-            *.apkm|*.xapk|*.apks)
-              gh release download --repo REAndroid/APKEditor --pattern 'APKEditor-*.jar' --dir "$RUNNER_TEMP" --clobber
-              ED=$(ls "$RUNNER_TEMP"/APKEditor-*.jar | head -n 1)
-              java -jar "$ED" m -i "$SRC" -o "$BASE_DIR/merged.apk"
-              SRC="$BASE_DIR/merged.apk"
-              ;;
-          esac
-          echo "apk=$SRC" >> "$GITHUB_OUTPUT"
+          echo "APK dasar dipakai: $FOUND"
+          echo "  versi   : $(apk_ver "$FOUND")"
+          echo "  package : $(apk_pkg "$FOUND")"
+          echo "apk=$FOUND" >> "$GITHUB_OUTPUT"
 
       - name: Ambil keystore penanda tangan (supaya APK baru bisa menimpa yang lama)
         id: ks
@@ -300,6 +338,11 @@ jobs:
         run: |
           set +e
           F="${{ steps.patch.outputs.file }}"
+          AAPT2=$(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$AAPT2" ]; then
+            echo "== APK hasil =="
+            "$AAPT2" dump badging "$F" 2>/dev/null | grep -E "^package:|application-label:'" | head -n 3
+          fi
           echo "== Dex ML Kit di assets APK =="
           unzip -l "$F" | grep -E 'assets/kataklik-mlkit/' || echo "TIDAK ADA dex ML Kit di APK (ML Kit tertanam tidak aktif)"
           echo "== Library native ML Kit di APK =="
