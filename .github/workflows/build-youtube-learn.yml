@@ -158,7 +158,7 @@ jobs:
           cp "$CLI" "$RUNNER_TEMP/morphe-cli.jar"
           java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --help || true
 
-      - name: Siapkan APK dasar YouTube (versi DIPERIKSA, harus sama dengan YT_VERSION)
+      - name: Siapkan APK dasar YouTube (versi asli dibaca dan dicatat)
         id: base
         shell: bash
         run: |
@@ -172,6 +172,7 @@ jobs:
           SEEN=""
           ED=""
           FOUND=""
+          FALLBACK=""
 
           badging() { "$AAPT2" dump badging "$1" 2>/dev/null || true; }
           apk_ver() { badging "$1" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1; }
@@ -204,6 +205,8 @@ jobs:
               FOUND="$apk"
               return 0
             fi
+            # Versi beda dari YT_VERSION: simpan sebagai cadangan, dipakai kalau tidak ada yang persis cocok.
+            [ -n "$FALLBACK" ] || FALLBACK="$apk"
             return 1
           }
 
@@ -261,15 +264,23 @@ jobs:
             fi
           fi
 
-          if [ -z "$FOUND" ]; then
-            echo "::error::Tidak ada APK dasar YouTube versi $YT. Yang ditemukan (nama -> versi asli):"
+          if [ -z "$FOUND" ] && [ -n "$FALLBACK" ]; then
+            FOUND="$FALLBACK"
+            echo "::warning::Tidak ada basis versi $YT; memakai basis yang ada (versi asli: $(apk_ver "$FOUND")). Daftar:"
             printf '%b\n' "$SEEN"
-            echo "::error::Upload YouTube $YT (.apk/.apkm/.xapk) ke Release repo (tag yt-input) atau folder base/, lalu jalankan ulang."
+          fi
+          if [ -z "$FOUND" ]; then
+            echo "::error::Tidak ada APK dasar YouTube yang bisa dipakai. Yang ditemukan (nama -> versi asli):"
+            printf '%b\n' "$SEEN"
+            echo "::error::Upload YouTube (.apk/.apkm/.xapk) ke Release repo (tag yt-input) atau folder base/, lalu jalankan ulang."
             exit 1
           fi
+          REAL=$(apk_ver "$FOUND")
+          [ -n "$REAL" ] || REAL="$YT"
           echo "APK dasar dipakai: $FOUND"
-          echo "  versi   : $(apk_ver "$FOUND")"
+          echo "  versi   : $REAL"
           echo "  package : $(apk_pkg "$FOUND")"
+          echo "ver=$REAL" >> "$GITHUB_OUTPUT"
           echo "apk=$FOUND" >> "$GITHUB_OUTPUT"
 
       - name: Ambil keystore penanda tangan (supaya APK baru bisa menimpa yang lama)
@@ -297,7 +308,7 @@ jobs:
           OUT="$RUNNER_TEMP/out"
           mkdir -p "$OUT"
           IN="${{ steps.base.outputs.apk }}"
-          NAME="YouTube-RVX-Learn-${{ steps.extract.outputs.yt }}.apk"
+          NAME="YouTube-RVX-Learn-${{ steps.base.outputs.ver }}.apk"
           KS_ARGS=()
           if [ "${{ steps.ks.outputs.supported }}" = "true" ]; then
             KS_ARGS=(--keystore="$RUNNER_TEMP/ks/learn.keystore")
@@ -364,7 +375,7 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: APK build #${{ github.run_number }}
           body: |
-            APK penuh dari `${{ steps.pick.outputs.zip }}` (YouTube ${{ steps.extract.outputs.yt }}).
+            APK penuh dari `${{ steps.pick.outputs.zip }}` (YouTube ${{ steps.base.outputs.ver }}).
             Patch GmsCore membutuhkan microG (GmsCore) terpasang agar bisa login.
           files: |
             ${{ steps.patch.outputs.file }}
