@@ -113,6 +113,25 @@ jobs:
             echo "tests/engine/run_engine_test.py tidak ada, dilewati"
           fi
 
+      - name: Siapkan ML Kit tertanam (native + manifest dari mlkit-pack)
+        # Kalau langkah ini gagal, build TETAP lanjut tanpa ML Kit tertanam (terjemahan memakai cadangan Kamus Notif).
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ steps.extract.outputs.proj }}
+        run: |
+          set -euo pipefail
+          if [ ! -d mlkit-pack ]; then
+            echo "mlkit-pack tidak ada di zip, dilewati"
+            exit 0
+          fi
+          # AGP 8.5 butuh Gradle 8.7 (proyek utama memakai wrapper-nya sendiri yang lebih baru)
+          curl -fsSL -o "$RUNNER_TEMP/gradle-8.7-bin.zip" https://services.gradle.org/distributions/gradle-8.7-bin.zip
+          unzip -q -o "$RUNNER_TEMP/gradle-8.7-bin.zip" -d "$RUNNER_TEMP"
+          (cd mlkit-pack && "$RUNNER_TEMP/gradle-8.7/bin/gradle" :app:assembleDebug --no-daemon --stacktrace)
+          python3 mlkit-pack/stage_mlkit.py
+          echo "Hasil staging:"
+          find patches/src/main/resources/youtube/learnmode/mlkit -type f -exec ls -la {} \;
+
       - name: Build patch (.mpp)
         shell: bash
         working-directory: ${{ steps.extract.outputs.proj }}
@@ -237,6 +256,19 @@ jobs:
           ls -la "$OUT"
           echo "file=$OUT/$NAME" >> "$GITHUB_OUTPUT"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Cek ML Kit di APK hasil
+        shell: bash
+        run: |
+          set +e
+          F="${{ steps.patch.outputs.file }}"
+          echo "== Dex ML Kit di assets APK =="
+          unzip -l "$F" | grep -E 'assets/kataklik-mlkit/' || echo "TIDAK ADA dex ML Kit di APK (ML Kit tertanam tidak aktif; pakai cadangan Kamus Notif)"
+          echo "== Library native ML Kit di APK =="
+          unzip -l "$F" | grep -E 'lib/[^/]+/lib.*(translate|mlkit|tflite|odml|nlp)' || echo "TIDAK ADA .so ML Kit di APK"
+          echo "== Komponen ML Kit di manifest (dari .mpp) =="
+          unzip -p "$RUNNER_TEMP/patches.mpp" 'youtube/learnmode/mlkit/manifest-fragment.xml' 2>/dev/null | grep -o 'android:name="[^"]*"' | head -n 20 || echo "tidak ada fragment manifest"
+          exit 0
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
