@@ -78,6 +78,9 @@ jobs:
               unzip -q -o "$U" -d "$RUNNER_TEMP/src"
             fi
           done
+          echo "== Versi kode yang akan dibuild =="
+          grep -rho 'Tampilan (v[0-9]*)' "$RUNNER_TEMP/src" --include=LearnSettingsDialog.java | head -n 1 || echo "label versi tidak ditemukan"
+          echo "Zip penuh: ${{ steps.pick.outputs.zip }} | update ditumpuk: lihat baris 'Menumpuk update' di atas"
           GW=$(find "$RUNNER_TEMP/src" -maxdepth 4 -name gradlew -not -path '*/node_modules/*' | head -n 1)
           if [ -z "$GW" ]; then
             echo "::error::gradlew tidak ditemukan di dalam zip. Pastikan zip berisi proyek lengkap."
