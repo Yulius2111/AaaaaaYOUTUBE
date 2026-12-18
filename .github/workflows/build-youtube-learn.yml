@@ -7,7 +7,8 @@ name: Build APK dari ZIP
 on:
   push:
     paths:
-      - '*.zip'
+      - 'YoutubeKW-learn-rvx-v*.zip'
+      - 'update-v*.zip'
   workflow_dispatch:
     inputs:
       zip_name:
@@ -51,19 +52,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Zip penuh = YoutubeKW-learn-rvx-vNN.zip (versi terbesar dipakai).
+          # Zip kecil = update-vNN.zip, ditumpuk di atas zip penuh kalau NN lebih besar.
           ZIP="$IN_ZIP"
-          if [ -z "$ZIP" ] && [ -n "${EVT_BEFORE:-}" ] && [ "$EVT_BEFORE" != "0000000000000000000000000000000000000000" ] \
-             && git cat-file -e "$EVT_BEFORE" 2>/dev/null; then
-            ZIP=$(git diff --name-only --diff-filter=AM "$EVT_BEFORE" "$EVT_SHA" -- '*.zip' | grep -v '/' | tail -n 1 || true)
-          fi
-          if [ -z "$ZIP" ]; then
-            ZIP=$(ls -t ./*.zip 2>/dev/null | head -n 1 | sed 's|^\./||' || true)
-          fi
+          [ -n "$ZIP" ] || ZIP=$(ls YoutubeKW-learn-rvx-v*.zip 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
-            echo "::error::Tidak ada file .zip di folder utama repo. Upload zip proyek ke folder utama."
+            echo "::error::Zip penuh YoutubeKW-learn-rvx-vNN.zip tidak ada di folder utama repo."
             exit 1
           fi
-          echo "Zip dipakai: $ZIP"
+          echo "Zip penuh: $ZIP"
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
 
       - name: Extract zip
@@ -73,6 +70,14 @@ jobs:
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/src" && mkdir -p "$RUNNER_TEMP/src"
           unzip -q "${{ steps.pick.outputs.zip }}" -d "$RUNNER_TEMP/src"
+          BASE_NO=$(echo "${{ steps.pick.outputs.zip }}" | grep -oE 'v[0-9]+' | tail -n 1 | tr -d v || true)
+          for U in $(ls update-v*.zip 2>/dev/null | sort -V); do
+            NO=$(echo "$U" | grep -oE '[0-9]+' | head -n 1)
+            if [ "$NO" -gt "${BASE_NO:-0}" ]; then
+              echo "Menumpuk update: $U"
+              unzip -q -o "$U" -d "$RUNNER_TEMP/src"
+            fi
+          done
           GW=$(find "$RUNNER_TEMP/src" -maxdepth 4 -name gradlew -not -path '*/node_modules/*' | head -n 1)
           if [ -z "$GW" ]; then
             echo "::error::gradlew tidak ditemukan di dalam zip. Pastikan zip berisi proyek lengkap."
@@ -128,9 +133,10 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/gradle-8.7-bin.zip" https://services.gradle.org/distributions/gradle-8.7-bin.zip
           unzip -q -o "$RUNNER_TEMP/gradle-8.7-bin.zip" -d "$RUNNER_TEMP"
           (cd mlkit-pack && "$RUNNER_TEMP/gradle-8.7/bin/gradle" :app:assembleDebug --no-daemon --stacktrace)
-          python3 mlkit-pack/stage_mlkit.py
+          AAPT2=$(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          AAPT2="$AAPT2" python3 mlkit-pack/stage.py
           echo "Hasil staging:"
-          find patches/src/main/resources/youtube/learnmode/mlkit -type f -exec ls -la {} \;
+          find patches/src/main/resources/youtube/learnmode -name "morphe_ml_*" -o -name "manifest-services.txt" | xargs ls -la
 
       - name: Build patch (.mpp)
         shell: bash
@@ -313,8 +319,17 @@ jobs:
           if [ "${{ steps.ks.outputs.supported }}" = "true" ]; then
             KS_ARGS=(--keystore="$RUNNER_TEMP/ks/learn.keystore")
           fi
-          if java -jar "$RUNNER_TEMP/morphe-cli.jar" patch "${KS_ARGS[@]}" --patches "$RUNNER_TEMP/patches.mpp" -o "$OUT/$NAME" "$IN"; then
-            echo "Patch selesai dengan -o"
+          # versionCode naik tiap build: versionCode asli + nomor run.
+          AAPT2=$(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          CODE=$("$AAPT2" dump badging "$IN" 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1 || true)
+          VC_ARGS=()
+          if [ -n "$CODE" ]; then
+            VC_ARGS=(-e "Change version code" "-OversionCode=$((CODE + GITHUB_RUN_NUMBER))")
+          fi
+          if java -jar "$RUNNER_TEMP/morphe-cli.jar" patch "${KS_ARGS[@]}" --patches "$RUNNER_TEMP/patches.mpp" "${VC_ARGS[@]}" -o "$OUT/$NAME" "$IN"; then
+            echo "Patch selesai, versionCode dinaikkan"
+          elif java -jar "$RUNNER_TEMP/morphe-cli.jar" patch "${KS_ARGS[@]}" --patches "$RUNNER_TEMP/patches.mpp" -o "$OUT/$NAME" "$IN"; then
+            echo "::warning::versionCode gagal dinaikkan; APK memakai versionCode asli."
           else
             echo "Mencoba lagi tanpa -o (nama output otomatis)..."
             cd "$(dirname "$IN")"
@@ -354,12 +369,10 @@ jobs:
             echo "== APK hasil =="
             "$AAPT2" dump badging "$F" 2>/dev/null | grep -E "^package:|application-label:'" | head -n 3
           fi
-          echo "== Dex ML Kit di assets APK =="
-          unzip -l "$F" | grep -E 'assets/kataklik-mlkit/' || echo "TIDAK ADA dex ML Kit di APK (ML Kit tertanam tidak aktif)"
-          echo "== Library native ML Kit di APK =="
-          unzip -l "$F" | grep -E 'lib/[^/]+/lib.*(translate|mlkit|tflite|odml|nlp)' || echo "TIDAK ADA .so ML Kit di APK"
-          echo "== Komponen ML Kit di manifest (dari .mpp) =="
-          unzip -p "$RUNNER_TEMP/patches.mpp" 'youtube/learnmode/mlkit/manifest-fragment.xml' 2>/dev/null | grep -o 'android:name="[^"]*"' | head -n 20 || echo "tidak ada fragment manifest"
+          echo "== Paket ML Kit di APK (res/raw) =="
+          unzip -l "$F" | grep -E 'morphe_ml_(pack|libs)|res/raw' | head -n 10 || echo "TIDAK ADA paket ML Kit di APK (opsi ML Kit akan menampilkan 'tidak tertanam')"
+          echo "== Service ML Kit di manifest APK =="
+          "$AAPT2" dump xmltree --file AndroidManifest.xml "$F" 2>/dev/null | grep -i "mlkit" | head -n 10 || echo "tidak ada service ML Kit di manifest"
           exit 0
 
       - name: Upload artifact
