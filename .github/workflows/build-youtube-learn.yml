@@ -329,10 +329,16 @@ jobs:
           if [ -n "$CODE" ]; then
             VC_ARGS=(-e "Change version code" "-OversionCode=$((CODE + GITHUB_RUN_NUMBER))")
           fi
-          if java -jar "$RUNNER_TEMP/morphe-cli.jar" patch "${KS_ARGS[@]}" --patches "$RUNNER_TEMP/patches.mpp" "${VC_ARGS[@]}" -o "$OUT/$NAME" "$IN"; then
-            echo "Patch selesai, versionCode dinaikkan"
-          elif java -jar "$RUNNER_TEMP/morphe-cli.jar" patch "${KS_ARGS[@]}" --patches "$RUNNER_TEMP/patches.mpp" -o "$OUT/$NAME" "$IN"; then
+          # Nama paket BARU supaya bisa dipasang berdampingan dengan YouTube bawaan/lain (tanpa konflik tanda tangan).
+          PKG_NAME="kataklik.youtube"
+          PKG_ARGS=(-e "GmsCore support" "-OpackageNameYouTube=$PKG_NAME")
+          CLI=(java -jar "$RUNNER_TEMP/morphe-cli.jar" patch "${KS_ARGS[@]}" --patches "$RUNNER_TEMP/patches.mpp")
+          if "${CLI[@]}" "${PKG_ARGS[@]}" "${VC_ARGS[@]}" -o "$OUT/$NAME" "$IN"; then
+            echo "Patch selesai: paket $PKG_NAME, versionCode dinaikkan"
+          elif "${CLI[@]}" "${PKG_ARGS[@]}" -o "$OUT/$NAME" "$IN"; then
             echo "::warning::versionCode gagal dinaikkan; APK memakai versionCode asli."
+          elif "${CLI[@]}" -o "$OUT/$NAME" "$IN"; then
+            echo "::warning::Nama paket GAGAL diganti; APK memakai nama paket asli (bisa konflik dengan YouTube terpasang)."
           else
             echo "Mencoba lagi tanpa -o (nama output otomatis)..."
             cd "$(dirname "$IN")"
@@ -371,6 +377,7 @@ jobs:
           if [ -n "$AAPT2" ]; then
             echo "== APK hasil =="
             "$AAPT2" dump badging "$F" 2>/dev/null | grep -E "^package:|application-label:'" | head -n 3
+            echo "(nama paket di atas harus kataklik.youtube; kalau com.google.android.youtube berarti penggantian nama gagal)"
           fi
           echo "== Paket ML Kit di APK (res/raw) =="
           unzip -l "$F" | grep -E 'morphe_ml_(pack|libs)|res/raw' | head -n 10 || echo "TIDAK ADA paket ML Kit di APK (opsi ML Kit akan menampilkan 'tidak tertanam')"
