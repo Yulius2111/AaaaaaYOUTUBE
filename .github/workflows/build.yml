@@ -1,0 +1,410 @@
+name: Build APK Release
+
+# Jalan otomatis setiap ada push ke main. Urutan sumber (yang belakangan menimpa):
+#   1. YoutubeKW-learn-rvx-vNN.zip (proyek dasar)
+#   2. update-vNN.zip yang nomornya lebih besar dari dasar
+#   3. file lepas di repo (extensions/, patches/, mlkit-pack/, dst.)
+# Hasil: satu APK Release yang sudah signed, di Artifacts dan Releases.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      zip_name:
+        description: 'Nama file zip di folder utama (kosong = zip terbaru)'
+        required: false
+        default: ''
+      yt_version:
+        description: 'Versi YouTube (kosong = pakai build.config; contoh 20.05.46)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: build-from-zip
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_ACTOR: ${{ github.actor }}
+      IN_ZIP: ${{ github.event.inputs.zip_name }}
+      IN_YT: ${{ github.event.inputs.yt_version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pilih file zip
+        id: pick
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Zip penuh = YoutubeKW-learn-rvx-vNN.zip (versi terbesar dipakai).
+          # Zip kecil = update-vNN.zip, ditumpuk di atas zip penuh kalau NN lebih besar.
+          ZIP="$IN_ZIP"
+          [ -n "$ZIP" ] || ZIP=$(ls YoutubeKW-learn-rvx-v*.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::Zip penuh YoutubeKW-learn-rvx-vNN.zip tidak ada di folder utama repo."
+            exit 1
+          fi
+          echo "Zip penuh: $ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Extract zip
+        id: extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/src" && mkdir -p "$RUNNER_TEMP/src"
+          unzip -q "${{ steps.pick.outputs.zip }}" -d "$RUNNER_TEMP/src"
+          BASE_NO=$(echo "${{ steps.pick.outputs.zip }}" | grep -oE 'v[0-9]+' | tail -n 1 | tr -d v || true)
+          for U in $(ls update-v*.zip 2>/dev/null | sort -V); do
+            NO=$(echo "$U" | grep -oE '[0-9]+' | head -n 1)
+            if [ "$NO" -gt "${BASE_NO:-0}" ]; then
+              echo "Menumpuk update: $U"
+              unzip -q -o "$U" -d "$RUNNER_TEMP/src"
+            fi
+          done
+          GW=$(find "$RUNNER_TEMP/src" -maxdepth 4 -name gradlew -not -path '*/node_modules/*' | head -n 1)
+          if [ -z "$GW" ]; then
+            echo "::error::gradlew tidak ditemukan di dalam zip. Pastikan zip berisi proyek lengkap."
+            exit 1
+          fi
+          PROJ=$(dirname "$GW")
+          chmod +x "$PROJ/gradlew"
+          echo "Proyek: $PROJ"
+          echo "proj=$PROJ" >> "$GITHUB_OUTPUT"
+
+          # File lepas di repo menimpa isi zip (kecuali .github, base/, dan zip di folder utama).
+          git ls-files -z | grep -zvE '^(\.github/|base/)|^[^/]+\.zip$' \
+            | while IFS= read -r -d '' F; do
+                mkdir -p "$PROJ/$(dirname "$F")"
+                cp "$F" "$PROJ/$F"
+                echo "Menimpa dari repo: $F"
+              done
+
+          # Nomor versi diambil dari label di dialog pengaturan.
+          DLG="$PROJ/extensions/shared/src/main/java/app/morphe/extension/youtube/patches/learn/LearnSettingsDialog.java"
+          VER=$(grep -oE 'Tampilan \(v[0-9]+\)' "$DLG" | head -n 1 | grep -oE '[0-9]+' || true)
+          if [ -z "$VER" ]; then
+            echo "::error::Label 'Tampilan (vNN)' tidak ditemukan di LearnSettingsDialog.java"
+            exit 1
+          fi
+          echo "Versi kode: v$VER"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+          YT="$IN_YT"
+          if [ -z "$YT" ] && [ -f "$PROJ/build.config" ]; then
+            YT=$(grep -E '^YT_VERSION=' "$PROJ/build.config" | head -n 1 | cut -d= -f2 | tr -d '[:space:]' || true)
+          fi
+          [ -z "$YT" ] && YT="20.05.46"
+          echo "Versi YouTube: $YT"
+          echo "yt=$YT" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Tes engine subtitle (Python asli, cepat)
+        shell: bash
+        working-directory: ${{ steps.extract.outputs.proj }}
+        run: |
+          set -euo pipefail
+          # Engine ASLI Clean-Auto-Subs (Python) dijalankan lewat cas_driver.py, plus cek bahwa
+          # PyEngineSource.java (yang ikut di APK) sama persis dengan engines/python/*.py.
+          if [ -f tests/engine/run_engine_test.py ]; then
+            python3 tests/engine/run_engine_test.py
+          else
+            echo "tests/engine/run_engine_test.py tidak ada, dilewati"
+          fi
+
+      - name: Siapkan ML Kit tertanam (native + manifest dari mlkit-pack)
+        # Kalau langkah ini gagal, build TETAP lanjut tanpa ML Kit tertanam (terjemahan tidak aktif).
+        id: mlkit
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ steps.extract.outputs.proj }}
+        run: |
+          set -euo pipefail
+          if [ ! -d mlkit-pack ]; then
+            echo "mlkit-pack tidak ada di zip, dilewati"
+            exit 0
+          fi
+          # AGP 8.5 butuh Gradle 8.7 (proyek utama memakai wrapper-nya sendiri yang lebih baru)
+          curl -fsSL -o "$RUNNER_TEMP/gradle-8.7-bin.zip" https://services.gradle.org/distributions/gradle-8.7-bin.zip
+          unzip -q -o "$RUNNER_TEMP/gradle-8.7-bin.zip" -d "$RUNNER_TEMP"
+          (cd mlkit-pack && "$RUNNER_TEMP/gradle-8.7/bin/gradle" :app:assembleRelease -x lintVitalRelease --no-daemon --stacktrace)
+          AAPT2=$(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          AAPT2="$AAPT2" python3 mlkit-pack/stage.py
+          echo "Hasil staging:"
+          find patches/src/main/resources/youtube/learnmode -name "morphe_ml_*" -o -name "manifest-services.txt" | xargs ls -la
+
+      - name: Peringatan kalau ML Kit gagal
+        if: steps.mlkit.outcome == 'failure'
+        run: echo "::warning::ML Kit gagal disiapkan; APK ini dibuat TANPA ML Kit offline."
+
+      - name: Build patch (.mpp)
+        shell: bash
+        working-directory: ${{ steps.extract.outputs.proj }}
+        run: |
+          set -euo pipefail
+          ./gradlew :patches:build -x test --no-daemon --stacktrace
+          MPP=$(find . -path '*/build/libs/*' -name '*.mpp' | head -n 1 || true)
+          if [ -z "$MPP" ]; then
+            echo "::error::File .mpp tidak ditemukan setelah build. Isi build/libs:"
+            find . -path '*/build/libs/*' -type f | head -n 50
+            exit 1
+          fi
+          cp "$MPP" "$RUNNER_TEMP/patches.mpp"
+          echo "Patch bundle: $MPP"
+
+      - name: Ambil Morphe CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cli"
+          gh release download --repo MorpheApp/morphe-cli --pattern '*-all.jar' --dir "$RUNNER_TEMP/cli" --clobber \
+            || gh release download --repo MorpheApp/morphe-cli --pattern '*.jar' --dir "$RUNNER_TEMP/cli" --clobber
+          CLI=$(ls "$RUNNER_TEMP"/cli/*.jar | head -n 1)
+          cp "$CLI" "$RUNNER_TEMP/morphe-cli.jar"
+          java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --help || true
+
+      - name: Siapkan APK dasar YouTube (versi asli dibaca dan dicatat)
+        id: base
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_DIR="$RUNNER_TEMP/base"
+          mkdir -p "$BASE_DIR/dl"
+          YT="${{ steps.extract.outputs.yt }}"
+          PROJ="${{ steps.extract.outputs.proj }}"
+          AAPT2=$(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          echo "Versi yang diminta: $YT | aapt2: ${AAPT2:-tidak ada}"
+          SEEN=""
+          ED=""
+          FOUND=""
+          FALLBACK=""
+
+          badging() { "$AAPT2" dump badging "$1" 2>/dev/null || true; }
+          apk_ver() { badging "$1" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1; }
+          apk_pkg() { badging "$1" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1; }
+
+          # Coba satu berkas kandidat. Sukses (return 0) hanya kalau versi aslinya = YT; hasilnya di FOUND.
+          try_file() {
+            local f="$1" apk="$1" v=""
+            case "$f" in
+              *.apkm|*.xapk|*.apks)
+                if [ -z "$ED" ]; then
+                  gh release download --repo REAndroid/APKEditor --pattern 'APKEditor-*.jar' --dir "$RUNNER_TEMP" --clobber
+                  ED=$(ls "$RUNNER_TEMP"/APKEditor-*.jar | head -n 1)
+                fi
+                apk="$BASE_DIR/merged-$(basename "$f").apk"
+                if ! java -jar "$ED" m -i "$f" -o "$apk" >/dev/null 2>&1; then
+                  SEEN="$SEEN\n$(basename "$f") -> gagal digabung"
+                  return 1
+                fi
+                ;;
+            esac
+            if [ -z "$AAPT2" ]; then
+              echo "::warning::aapt2 tidak ada, versi $(basename "$f") tidak bisa diperiksa; dipakai apa adanya."
+              FOUND="$apk"
+              return 0
+            fi
+            v=$(apk_ver "$apk")
+            SEEN="$SEEN\n$(basename "$f") -> ${v:-?}"
+            if [ "$v" = "$YT" ]; then
+              FOUND="$apk"
+              return 0
+            fi
+            # Versi beda dari YT_VERSION: simpan sebagai cadangan, dipakai kalau tidak ada yang persis cocok.
+            [ -n "$FALLBACK" ] || FALLBACK="$apk"
+            return 1
+          }
+
+          # 1) folder base/ (di repo atau di dalam zip)
+          for d in "$GITHUB_WORKSPACE/base" "$PROJ/base"; do
+            [ -d "$d" ] || continue
+            for f in "$d"/*.apk "$d"/*.apkm "$d"/*.xapk "$d"/*.apks; do
+              [ -f "$f" ] || continue
+              [ -z "$FOUND" ] || break
+              try_file "$f" || true
+            done
+          done
+
+          # 2) aset di Release repo ini. Urutan: tag yt-input + nama memuat versi, lalu nama memuat versi di tag lain,
+          #    lalu sisanya. Setiap kandidat diunduh lalu diperiksa versi aslinya; yang tidak cocok dilewati.
+          if [ -z "$FOUND" ]; then
+            echo "Mencari YouTube $YT di Release repo ini..."
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | .tag_name as $t | .assets[] | [$t, .id, .name] | @tsv' > "$RUNNER_TEMP/assets.tsv" || true
+            echo "Semua aset Release:"; cat "$RUNNER_TEMP/assets.tsv" || true
+            SKIP='RVX-Learn|patched|revanced|morphe|\.mpp$|\.ya?ml$|\.md$|\.txt$|\.json$|\.keystore$'
+            EXT='\.(apk|apkm|xapk|apks)$'
+            {
+              awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -iE "$EXT" | grep -viE "$SKIP" | grep -F "$YT" || true
+              grep -iE "$EXT" "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" | grep -F "$YT" || true
+              awk -F'\t' '$1=="yt-input"' "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" || true
+              grep -iE "$EXT" "$RUNNER_TEMP/assets.tsv" | grep -viE "$SKIP" || true
+            } | awk -F'\t' '!seen[$2]++' | head -n 6 > "$RUNNER_TEMP/cands.tsv" || true
+            while IFS=$'\t' read -r TAG AID ANAME; do
+              [ -n "${AID:-}" ] || continue
+              case "$ANAME" in
+                *.apk|*.apkm|*.xapk|*.apks) N="$ANAME" ;;
+                *) N="$ANAME.apkm" ;;
+              esac
+              echo "Mengunduh kandidat: $ANAME"
+              gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$AID" > "$BASE_DIR/dl/$N"
+              if try_file "$BASE_DIR/dl/$N"; then break; fi
+            done < "$RUNNER_TEMP/cands.tsv"
+          fi
+
+          # 3) terakhir: apkeep (APKPure; sering ditolak)
+          if [ -z "$FOUND" ]; then
+            echo "Mengunduh YouTube $YT lewat apkeep..."
+            gh release download --repo EFForg/apkeep --pattern 'apkeep-x86_64-unknown-linux-gnu' --dir "$RUNNER_TEMP" --clobber || true
+            if [ -f "$RUNNER_TEMP/apkeep-x86_64-unknown-linux-gnu" ]; then
+              mv "$RUNNER_TEMP/apkeep-x86_64-unknown-linux-gnu" "$RUNNER_TEMP/apkeep"
+              chmod +x "$RUNNER_TEMP/apkeep"
+              mkdir -p "$BASE_DIR/apkeep"
+              "$RUNNER_TEMP/apkeep" -a "com.google.android.youtube@$YT" -d apk-pure "$BASE_DIR/apkeep" || true
+              for f in "$BASE_DIR"/apkeep/*; do
+                [ -f "$f" ] || continue
+                [ -z "$FOUND" ] || break
+                try_file "$f" || true
+              done
+            fi
+          fi
+
+          if [ -z "$FOUND" ] && [ -n "$FALLBACK" ]; then
+            FOUND="$FALLBACK"
+            echo "::warning::Tidak ada basis versi $YT; memakai basis yang ada (versi asli: $(apk_ver "$FOUND")). Daftar:"
+            printf '%b\n' "$SEEN"
+          fi
+          if [ -z "$FOUND" ]; then
+            echo "::error::Tidak ada APK dasar YouTube yang bisa dipakai. Yang ditemukan (nama -> versi asli):"
+            printf '%b\n' "$SEEN"
+            echo "::error::Upload YouTube (.apk/.apkm/.xapk) ke Release repo (tag yt-input) atau folder base/, lalu jalankan ulang."
+            exit 1
+          fi
+          REAL=$(apk_ver "$FOUND")
+          [ -n "$REAL" ] || REAL="$YT"
+          echo "APK dasar dipakai: $FOUND"
+          echo "  versi   : $REAL"
+          echo "  package : $(apk_pkg "$FOUND")"
+          echo "ver=$REAL" >> "$GITHUB_OUTPUT"
+          echo "apk=$FOUND" >> "$GITHUB_OUTPUT"
+
+      - name: Ambil keystore tetap (wajib sama, supaya APK baru menimpa yang lama)
+        id: ks
+        shell: bash
+        run: |
+          set -euo pipefail
+          KS="$RUNNER_TEMP/ks/learn.keystore"
+          mkdir -p "$RUNNER_TEMP/ks"
+          if ! java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --help 2>&1 | grep -q -- '--keystore'; then
+            echo "::error::morphe-cli tidak punya opsi --keystore; build dihentikan agar kunci tidak berganti."
+            exit 1
+          fi
+          TAGS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -qx 'signing' <<< "$TAGS"; then
+            gh release download signing --repo "$GITHUB_REPOSITORY" --pattern 'learn.keystore' --dir "$RUNNER_TEMP/ks"
+            test -s "$KS"
+            echo "Keystore lama dipakai"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          elif grep -qE '^(build-|v[0-9])' <<< "$TAGS"; then
+            echo "::error::Release 'signing' hilang padahal APK sudah pernah dirilis. Kembalikan learn.keystore ke release 'signing'."
+            exit 1
+          else
+            echo "Build pertama: keystore baru dibuat"
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Patch jadi APK Release signed
+        id: patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          IN="${{ steps.base.outputs.apk }}"
+          VER="${{ steps.extract.outputs.ver }}"
+          NAME="YouTube-RVX-Learn-v$VER-${{ steps.base.outputs.ver }}.apk"
+          PKG_NAME="kataklik.youtube"
+          BT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -n 1)
+          CODE=$("$BT/aapt2" dump badging "$IN" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)
+          [ -n "$CODE" ] || { echo "::error::versionCode APK dasar tidak terbaca."; exit 1; }
+          # Selalu naik: nomor versi x 1000 + nomor run.
+          NEW_CODE=$((CODE + VER * 1000 + GITHUB_RUN_NUMBER % 1000))
+          java -jar "$RUNNER_TEMP/morphe-cli.jar" patch \
+            --keystore="$RUNNER_TEMP/ks/learn.keystore" \
+            --patches "$RUNNER_TEMP/patches.mpp" \
+            -e "GmsCore support" "-OpackageNameYouTube=$PKG_NAME" \
+            -e "Change version code" "-OversionCode=$NEW_CODE" \
+            -o "$OUT/$NAME" "$IN"
+          # Pastikan hasil benar sebelum dirilis.
+          BADGE=$("$BT/aapt2" dump badging "$OUT/$NAME" | grep '^package:')
+          echo "$BADGE"
+          grep -q "name='$PKG_NAME'" <<< "$BADGE" || { echo "::error::applicationId bukan $PKG_NAME"; exit 1; }
+          grep -q "versionCode='$NEW_CODE'" <<< "$BADGE" || { echo "::error::versionCode bukan $NEW_CODE"; exit 1; }
+          "$BT/apksigner" verify --print-certs "$OUT/$NAME"
+          echo "file=$OUT/$NAME" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$NEW_CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Simpan keystore (hanya build pertama)
+        if: steps.ks.outputs.new == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create signing "$RUNNER_TEMP/ks/learn.keystore" --repo "$GITHUB_REPOSITORY" \
+            --title "signing (JANGAN DIHAPUS)" \
+            --notes "Keystore penanda tangan APK. Jangan dihapus."
+
+      - name: Cek ML Kit di APK hasil
+        shell: bash
+        run: |
+          set +e
+          F="${{ steps.patch.outputs.file }}"
+          AAPT2=$(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$AAPT2" ]; then
+            echo "== APK hasil =="
+            "$AAPT2" dump badging "$F" 2>/dev/null | grep -E "^package:|application-label:'" | head -n 3
+            echo "(nama paket di atas harus kataklik.youtube; kalau com.google.android.youtube berarti penggantian nama gagal)"
+          fi
+          echo "== Paket ML Kit di APK (res/raw) =="
+          unzip -l "$F" | grep -E 'morphe_ml_(pack|libs)|res/raw' | head -n 10 || echo "TIDAK ADA paket ML Kit di APK (opsi ML Kit akan menampilkan 'tidak tertanam')"
+          echo "== Service ML Kit di manifest APK =="
+          "$AAPT2" dump xmltree --file AndroidManifest.xml "$F" 2>/dev/null | grep -i "mlkit" | head -n 10 || echo "tidak ada service ML Kit di manifest"
+          exit 0
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.patch.outputs.name }}
+          path: ${{ steps.patch.outputs.file }}
+          if-no-files-found: error
+
+      - name: Buat Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.extract.outputs.ver }}-b${{ github.run_number }}
+          name: v${{ steps.extract.outputs.ver }} (build ${{ github.run_number }})
+          body: |
+            APK Release signed v${{ steps.extract.outputs.ver }} (YouTube ${{ steps.base.outputs.ver }}, versionCode ${{ steps.patch.outputs.code }}).
+            Patch GmsCore membutuhkan microG (GmsCore) terpasang agar bisa login.
+          files: |
+            ${{ steps.patch.outputs.file }}

@@ -3,7 +3,7 @@
 Dijalankan dari folder proyek utama. Env AAPT2 = path aapt2."""
 import glob, os, re, subprocess, sys, zipfile
 
-apk = "mlkit-pack/app/build/outputs/apk/debug/app-debug.apk"
+apk = "mlkit-pack/app/build/outputs/apk/release/app-release-unsigned.apk"
 raw = "patches/src/main/resources/youtube/learnmode/raw"
 frag = "patches/src/main/resources/youtube/learnmode/mlkit"
 os.makedirs(raw, exist_ok=True)

@@ -152,7 +152,7 @@ public final class LearnSettingsDialog {
         root.addView(modeBtn[0]);
 
         // ---- tampilan
-        root.addView(title(a, "Tampilan (v26)"));
+        root.addView(title(a, "Tampilan (v27)"));
         addSlider(root, a, "Ukuran font", LearnSettings.FONT_MIN, LearnSettings.FONT_MAX,
                 LearnSettings.fontSp(), v -> v + " sp", v -> {
                     LearnSettings.setFontSp(v);
