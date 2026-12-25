@@ -309,29 +309,29 @@ jobs:
           echo "apk=$FOUND" >> "$GITHUB_OUTPUT"
 
       - name: Ambil keystore tetap (wajib sama, supaya APK baru menimpa yang lama)
-        id: ks
         shell: bash
         run: |
           set -euo pipefail
           KS="$RUNNER_TEMP/ks/learn.keystore"
           mkdir -p "$RUNNER_TEMP/ks"
-          if ! java -jar "$RUNNER_TEMP/morphe-cli.jar" patch --help 2>&1 | grep -q -- '--keystore'; then
-            echo "::error::morphe-cli tidak punya opsi --keystore; build dihentikan agar kunci tidak berganti."
-            exit 1
-          fi
           TAGS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
           if grep -qx 'signing' <<< "$TAGS"; then
             gh release download signing --repo "$GITHUB_REPOSITORY" --pattern 'learn.keystore' --dir "$RUNNER_TEMP/ks"
             test -s "$KS"
             echo "Keystore lama dipakai"
-            echo "new=false" >> "$GITHUB_OUTPUT"
-          elif grep -qE '^(build-|v[0-9])' <<< "$TAGS"; then
-            echo "::error::Release 'signing' hilang padahal APK sudah pernah dirilis. Kembalikan learn.keystore ke release 'signing'."
+          elif grep -qE '^v[0-9]+-b[0-9]+$' <<< "$TAGS"; then
+            echo "::error::Release 'signing' hilang padahal APK sudah dirilis. Kembalikan learn.keystore ke release 'signing'."
             exit 1
           else
-            echo "Build pertama: keystore baru dibuat"
-            echo "new=true" >> "$GITHUB_OUTPUT"
+            # Sekali saja: buat keystore dan simpan SEBELUM dipakai.
+            keytool -genkeypair -storetype PKCS12 -keystore "$KS" -alias Morphe \
+              -storepass Morphe -keypass Morphe -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Morphe"
+            gh release create signing "$KS" --repo "$GITHUB_REPOSITORY" --latest=false \
+              --title "signing (JANGAN DIHAPUS)" \
+              --notes "Keystore penanda tangan APK. Jangan dihapus."
+            echo "Keystore baru dibuat dan disimpan di release 'signing'"
           fi
+          keytool -list -v -keystore "$KS" -storepass Morphe | grep 'SHA256:'
 
       - name: Patch jadi APK Release signed
         id: patch
@@ -351,6 +351,9 @@ jobs:
           NEW_CODE=$((CODE + VER * 1000 + GITHUB_RUN_NUMBER % 1000))
           java -jar "$RUNNER_TEMP/morphe-cli.jar" patch \
             --keystore="$RUNNER_TEMP/ks/learn.keystore" \
+            --keystore-password=Morphe \
+            --keystore-entry-alias=Morphe \
+            --keystore-entry-password=Morphe \
             --patches "$RUNNER_TEMP/patches.mpp" \
             -e "GmsCore support" "-OpackageNameYouTube=$PKG_NAME" \
             -e "Change version code" "-OversionCode=$NEW_CODE" \
@@ -364,15 +367,6 @@ jobs:
           echo "file=$OUT/$NAME" >> "$GITHUB_OUTPUT"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           echo "code=$NEW_CODE" >> "$GITHUB_OUTPUT"
-
-      - name: Simpan keystore (hanya build pertama)
-        if: steps.ks.outputs.new == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh release create signing "$RUNNER_TEMP/ks/learn.keystore" --repo "$GITHUB_REPOSITORY" \
-            --title "signing (JANGAN DIHAPUS)" \
-            --notes "Keystore penanda tangan APK. Jangan dihapus."
 
       - name: Cek ML Kit di APK hasil
         shell: bash
